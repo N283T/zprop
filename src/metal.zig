@@ -42,6 +42,9 @@ pub const Error = error{
     GpuOutOfMemory,
     /// A command buffer ended with an error (the message is in `Diag`).
     GpuCommandFailed,
+    /// An array would have more elements than the kernels' 32-bit indices
+    /// reach (the message names the option to lower).
+    GpuBatchTooLarge,
 };
 
 pub const Id = *anyopaque;

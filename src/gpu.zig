@@ -98,6 +98,22 @@ pub const Kernel = enum {
     attentive_sum,
 };
 
+/// The threads per threadgroup each kernel is dispatched with (the
+/// kernels' threadgroup arrays and loops assume these numbers); checked
+/// against every pipeline's limit when the pipelines are built. Kernels
+/// dispatched with `dispatch1` take whatever the pipeline allows (up to
+/// 256).
+pub fn threadsOf(k: Kernel) usize {
+    return switch (k) {
+        .gemm_nn, .gemm_nt, .gemm_tn, .gemm_tt => 128,
+        .colsum => 32 * 16,
+        .sum_partials, .max_abs_partials => 256,
+        // `dispatch2` grids: 32 x 8.
+        .gemm_reduce, .gather_rows, .build_x, .concat_rows, .undirected_avg, .gather_sum, .edge_diff, .aggregate_fwd, .aggregate_bwd, .bn_eval, .attentive_sum => 32 * 8,
+        else => 1,
+    };
+}
+
 pub const Context = struct {
     gpa: Allocator,
     dev: metal.Device,
@@ -147,6 +163,11 @@ pub const Context = struct {
         inline for (comptime std.enums.values(Kernel), 0..) |k, i| {
             self.pipelines[i] = try self.dev.pipeline(@tagName(k), diag);
             built += 1;
+            const need = threadsOf(k);
+            if (self.pipelines[i].max_threads < need) {
+                diag.set("the GPU allows at most {d} threads per threadgroup for kernel '{s}', which needs {d}", .{ self.pipelines[i].max_threads, @tagName(k), need });
+                return error.PipelineFailed;
+            }
         }
         if (metal.enabled and std.c.getenv("ZCHEMPROP_GPU_KERNEL_TIMES") != null) {
             self.kernel_times = gpa.alloc(f64, n_kernels) catch null;
@@ -348,6 +369,7 @@ pub const Context = struct {
     /// A 2D grid `w x h` (x fastest), threadgroups of `tw x th`.
     pub fn dispatch2(self: *Context, k: Kernel, w: usize, h: usize, tw: usize, th: usize) void {
         if (w == 0 or h == 0) return;
+        std.debug.assert(tw * th <= threadsOf(k));
         const e = self.enc.?;
         e.setPipeline(self.pipeline(k));
         e.dispatchThreads(.{ .width = w, .height = h }, .{ .width = tw, .height = th });
@@ -356,6 +378,7 @@ pub const Context = struct {
 
     /// `groups` threadgroups of `threads` threads.
     pub fn dispatchGroups(self: *Context, k: Kernel, groups: metal.Size, threads: usize) void {
+        std.debug.assert(threads <= threadsOf(k));
         if (groups.width == 0 or groups.height == 0 or groups.depth == 0) return;
         const e = self.enc.?;
         e.setPipeline(self.pipeline(k));
@@ -524,6 +547,36 @@ pub const Context = struct {
         return self.replaceBuffer(&self.split_ws, f32, n, n / 2);
     }
 };
+
+/// An array the kernels index: its name and its element count as
+/// factors (multiplied without overflow).
+pub const ArraySize = struct { name: []const u8, factors: []const usize };
+
+/// The kernels index arrays, and count threads, with 32-bit numbers: every
+/// array of a batch must have fewer than 2^32 elements. Refuses (with a
+/// message naming the array and `option`, what to lower) otherwise. Called
+/// before anything is allocated or encoded, so that no count reaches a
+/// 32-bit conversion that would overflow.
+pub fn checkIndexable(diag: *Diag, arrays: []const ArraySize, option: []const u8) metal.Error!void {
+    for (arrays) |arr| {
+        var n: u128 = 1;
+        for (arr.factors) |f| n = @min(n * f, @as(u128, std.math.maxInt(u64)));
+        if (n > std.math.maxInt(u32)) {
+            diag.set("{s} would have {d} elements, more than the GPU kernels' 32-bit indices reach (4294967295); use a smaller {s}", .{ arr.name, n, option });
+            return error.GpuBatchTooLarge;
+        }
+    }
+}
+
+test checkIndexable {
+    var diag: Diag = .{};
+    try checkIndexable(&diag, &.{.{ .name = "a", .factors = &.{ 65535, 65537 } }}, "--batch-size");
+    try std.testing.expectError(error.GpuBatchTooLarge, checkIndexable(&diag, &.{ .{ .name = "x", .factors = &.{3} }, .{ .name = "edge states", .factors = &.{ 65536, 65536 } } }, "--batch-size"));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "edge states") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "--batch-size") != null);
+    // Factors whose product overflows 64 bits.
+    try std.testing.expectError(error.GpuBatchTooLarge, checkIndexable(&diag, &.{.{ .name = "y", .factors = &.{ 1 << 40, 1 << 40 } }}, "-b"));
+}
 
 fn checkU32(ctx: *Context, xs: []const usize) metal.Error!void {
     for (xs) |x| if (x > std.math.maxInt(u32)) {

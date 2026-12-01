@@ -179,6 +179,7 @@ pub const Runner = struct {
     index: net.GraphIndex = .{},
     host_out: std.ArrayList(f32) = .empty,
     prof: ?*profile.Profile = null,
+    out_rows: usize = 0,
 
     pub fn init(ctx: *gpu.Context, gpa: Allocator, d_v: usize, d_e: usize) Runner {
         return .{ .ctx = ctx, .gpa = gpa, .bg = .{ .init(d_v, d_e), .init(d_v, d_e) } };
@@ -206,6 +207,7 @@ pub const Runner = struct {
         const gpu_width = if (blocks == 0) m.d_h else m.ffn[blocks - 1].out_features;
         var n_valid: usize = 0;
         for (graphs) |g| n_valid += @intFromBool(g != null);
+        self.out_rows = n_valid;
         const out_buf = try self.out.get(ctx, f32, n_valid * gpu_width);
         // Batches.
         var row: usize = 0;
@@ -263,6 +265,14 @@ pub const Runner = struct {
         const na = bg.numAtoms();
         const ne = bg.numEdges();
         const nm = bg.n_mols;
+        var widest_w: usize = m.d_h;
+        for (m.ffn) |l| widest_w = @max(widest_w, @max(l.in_features, l.out_features));
+        try gpu.checkIndexable(&ctx.diag, &.{
+            .{ .name = "the edge states of a batch (edges x width)", .factors = &.{ ne, @max(m.d_h, m.W_i.in_features, m.W_h.in_features) } },
+            .{ .name = "the atom states of a batch (atoms x (d_v + d_h))", .factors = &.{ na, m.d_v + m.d_h } },
+            .{ .name = "the molecule states of a batch (molecules x FFN width)", .factors = &.{ nm, widest_w } },
+            .{ .name = "the outputs of a chunk", .factors = &.{ self.out_rows, widest_w } },
+        }, "-b/--batch-size");
         try self.index.build(gpa, nm, bg.batch.items, bg.src.items, bg.dst.items);
         const in = &self.sets[set];
         const V = try in.V.get(ctx, f32, na * m.d_v);

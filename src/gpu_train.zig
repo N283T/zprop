@@ -362,6 +362,14 @@ pub const Trainer = struct {
         var widest_ffn: usize = dh;
         for (a.ffn_hidden) |w| widest_ffn = @max(widest_ffn, w);
         widest_ffn = @max(widest_ffn, a.nOut());
+        // Every array (and so every count passed to a kernel) within 32-bit
+        // indices.
+        try gpu.checkIndexable(&ctx.diag, &.{
+            .{ .name = "the edge states (edges x d_h)", .factors = &.{ ne, @max(dh, a.d_v + a.d_e) } },
+            .{ .name = "the atom states (atoms x (d_v + d_h))", .factors = &.{ na, a.d_v + dh } },
+            .{ .name = "the molecule states (molecules x FFN width)", .factors = &.{ nm, @max(widest_ffn, a.n_tasks) } },
+            .{ .name = "the parameters", .factors = &.{layout.total} },
+        }, "--batch-size (or --message-hidden-dim)");
         const per_depth_bufs: usize = 2 + @as(usize, @intFromBool(a.undirected)) + @as(usize, @intFromBool(a.dropout > 0)) + @as(usize, @intFromBool(a.activation != .relu));
         const per_edge = (a.d_v + a.d_e) + dh * (6 + per_depth_bufs * a.depth);
         const per_atom = (a.d_v + dh) + dh * 6;
