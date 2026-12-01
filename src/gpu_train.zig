@@ -87,20 +87,7 @@ const Inputs = struct {
 /// Activation kinds of the shaders' `act_of`.
 pub const ActKind = enum(u32) { relu = 0, leaky = 1, elu = 2, tanh = 3, selu = 4, prelu_cols = 5 };
 
-pub const ActParams = extern struct {
-    n: u32,
-    kind: u32,
-    q: f32,
-    q_from_buf: u32,
-    q_index: u32,
-    cols: u32,
-    has_res: u32,
-    has_drop: u32,
-    rate: f32,
-    key_lo: u32,
-    key_hi: u32,
-    write_x: u32 = 1,
-};
+pub const ActParams = gpu.ActParams;
 
 const ActBwdParams = extern struct {
     n: u32,
@@ -109,9 +96,28 @@ const ActBwdParams = extern struct {
     q_from_buf: u32,
     q_index: u32,
     has_mask: u32,
-    has_acc: u32,
+    acc_mode: u32,
     prelu: u32,
+    src_mode: u32 = 0,
+    w: u32 = 1,
+    n_idx: u32 = 1,
+    n_rev: u32 = 1,
 };
+
+/// Where `actBwd`'s incoming gradient comes from (the kernel's `src_mode`):
+/// the output buffer itself, or computed on the fly (fused) from other
+/// buffers.
+const Source = union(enum) {
+    in_place,
+    /// `s[idx e] - h2[rev e]`.
+    edge_diff: struct { s: Buffer, idx: Buffer, h2: Buffer, rev: Buffer, n_idx: usize, n_rev: usize },
+    /// `s[idx e]`.
+    gather: struct { s: Buffer, idx: Buffer, n_idx: usize },
+    /// `(s[e] + s[rev e]) / 2`.
+    undirected: struct { s: Buffer, rev: Buffer, n_rev: usize },
+};
+
+const AccMode = enum(u32) { none = 0, add = 1, set = 2 };
 
 const RowsW = extern struct { rows: u32, w: u32, n_src: u32 };
 const BuildX = extern struct { ne: u32, dv: u32, de: u32, n_atoms: u32 };
@@ -598,8 +604,8 @@ pub const Trainer = struct {
         const ap = self.actParams(ne * dh);
 
         e.buildX(self.x, in.V, in.E, in.src, ne, a.d_v, a.d_e, na);
-        try ctx.gemm(.of(self.h0, 0, ne, dh), .of(self.x, 0, ne, dvde), self.wT(l.w_i, dh, dvde), if (l.b_i != null) .bias else .zero, self.biasVec(l.b_i));
-        e.act(self.h[0], self.h0, null, null, self.params, ap);
+        // H_0 = W_i x, and H = tau(H_0) in the product's epilogue.
+        try ctx.gemmAct(.of(self.h0, 0, ne, dh), .of(self.x, 0, ne, dvde), self.wT(l.w_i, dh, dvde), if (l.b_i != null) .bias else .zero, self.biasVec(l.b_i), true, .{ .out = self.h[0], .q_buf = self.params, .params = ap });
         var hcur = self.h[0];
         for (1..a.depth) |t| {
             var hin = hcur;
@@ -609,24 +615,25 @@ pub const Trainer = struct {
             }
             e.gatherSum(self.s_atoms, hin, ne, in.in_start, in.in_list, ne, na, dh);
             e.edgeDiff(self.msg[t], self.s_atoms, in.src, hin, in.rev, ne, dh, na);
-            try ctx.gemm(.of(self.z[t], 0, ne, dh), .of(self.msg[t], 0, ne, dh), self.wT(l.w_h, dh, dh), if (l.b_h != null) .bias else .zero, self.biasVec(l.b_h));
+            // Z = H_0 + W_h M, H = drop(tau(Z)) in the product's epilogue.
             var p = ap;
             p.has_res = 1;
-            // ReLU: the backward pass takes the sign from h, so z (h_0 +
-            // W_h m) need not be stored.
+            // ReLU: the backward pass takes the sign from h, so z need not
+            // be stored.
             p.write_x = @intFromBool(a.activation != .relu);
             if (drop) p = withDrop(p, dropout.?.at(0, 1 + t));
-            e.act(self.h[t], self.z[t], self.h0, if (drop) self.drop_h[t] else null, self.params, p);
+            try ctx.gemmAct(.of(self.z[t], 0, ne, dh), .of(self.msg[t], 0, ne, dh), self.wT(l.w_h, dh, dh), if (l.b_h != null) .bias else .zero, self.biasVec(l.b_h), true, .{ .out = self.h[t], .res = self.h0, .mask = if (drop) self.drop_h[t] else null, .q_buf = self.params, .params = p });
             hcur = self.h[t];
         }
         // Readout.
         e.gatherSum(self.s_atoms, hcur, ne, in.in_start, in.in_list, ne, na, dh);
         e.concat(self.cm, in.V, self.s_atoms, na, a.d_v, dh);
-        try ctx.gemm(.of(self.a_pre, 0, na, dh), .of(self.cm, 0, na, a.d_v + dh), self.wT(l.w_o, dh, a.d_v + dh), .bias, .{ .buf = self.params, .off = l.b_o });
         {
             var p = self.actParams(na * dh);
             if (drop) p = withDrop(p, dropout.?.at(0, 100));
-            e.act(self.a_out, self.a_pre, null, if (drop) self.drop_a else null, self.params, p);
+            // ReLU's backward pass reads a_out for the sign.
+            p.write_x = @intFromBool(a.activation != .relu);
+            try ctx.gemmAct(.of(self.a_pre, 0, na, dh), .of(self.cm, 0, na, a.d_v + dh), self.wT(l.w_o, dh, a.d_v + dh), .bias, .{ .buf = self.params, .off = l.b_o }, true, .{ .out = self.a_out, .mask = if (drop) self.drop_a else null, .q_buf = self.params, .params = p });
         }
         const agg_kind: u32 = switch (a.aggregation) {
             .mean => 0,
@@ -669,15 +676,18 @@ pub const Trainer = struct {
         for (0..n_layers) |k| {
             const in_w = l.ffn_in[k];
             const out_w = l.ffn_out[k];
-            var input = cur;
-            if (k > 0) {
-                input = self.f_in[k];
-                var p = self.actParams(nm * in_w);
-                if (drop) p = withDrop(p, dropout.?.at(0, 200 + k));
-                e.act(input, cur, null, if (drop) self.drop_f[k] else null, self.params, p);
-            }
+            const input = if (k > 0) self.f_in[k] else cur;
             const y = if (k + 1 == n_layers) self.out else self.f_pre[k];
-            try ctx.gemm(.of(y, 0, nm, out_w), .of(input, 0, nm, in_w), self.wT(l.ffn_w[k], out_w, in_w), .bias, .{ .buf = self.params, .off = l.ffn_b[k] });
+            const wt = self.wT(l.ffn_w[k], out_w, in_w);
+            const bias: gpu.Vec = .{ .buf = self.params, .off = l.ffn_b[k] };
+            if (k + 1 < n_layers) {
+                // The next layer's input, drop(tau(y)), in the epilogue.
+                var p = self.actParams(nm * out_w);
+                if (drop) p = withDrop(p, dropout.?.at(0, 200 + k + 1));
+                try ctx.gemmAct(.of(y, 0, nm, out_w), .of(input, 0, nm, in_w), wt, .bias, bias, true, .{ .out = self.f_in[k + 1], .mask = if (drop) self.drop_f[k + 1] else null, .q_buf = self.params, .params = p });
+            } else {
+                try ctx.gemm(.of(y, 0, nm, out_w), .of(input, 0, nm, in_w), wt, .bias, bias);
+            }
             cur = y;
         }
     }
@@ -709,25 +719,56 @@ pub const Trainer = struct {
 
     // --- backward ----------------------------------------------------------
 
-    fn actBwd(self: *Self, d: Buffer, pre: Buffer, post: Buffer, mask: ?Buffer, acc: ?Buffer, n: usize, prelu_slot: *usize) void {
+    /// The activation's backward pass into `d` (`n` values, rows of `w`),
+    /// its incoming gradient from `src`, its residual share into `acc`.
+    fn actBwd(self: *Self, d: Buffer, src: Source, pre: Buffer, post: Buffer, mask: ?Buffer, acc: ?Buffer, acc_mode: AccMode, n: usize, w: usize, prelu_slot: *usize) void {
         if (n == 0) return;
         const a = self.arch;
         const ctx = self.ctx;
         const is_prelu = a.activation == .prelu;
-        const p: ActBwdParams = .{
+        var p: ActBwdParams = .{
             .n = u(n),
-            .kind = @backingInt(actKind(a.activation)),
+            .kind = @intFromEnum(actKind(a.activation)),
             .q = switch (a.activation) {
-                .leaky_relu => |s| s,
+                .leaky_relu => |sl| sl,
                 .elu => |al| al,
                 else => 0,
             },
             .q_from_buf = @intFromBool(is_prelu),
             .q_index = if (self.layout.prelu) |o| u(o) else 0,
             .has_mask = @intFromBool(mask != null),
-            .has_acc = @intFromBool(acc != null),
+            .acc_mode = if (acc != null) @intFromEnum(acc_mode) else 0,
             .prelu = @intFromBool(is_prelu),
+            .w = u(@max(w, 1)),
         };
+        var s_buf = d;
+        var idx = d;
+        var h2 = d;
+        var rev = d;
+        switch (src) {
+            .in_place => {},
+            .edge_diff => |x| {
+                p.src_mode = 1;
+                s_buf = x.s;
+                idx = x.idx;
+                h2 = x.h2;
+                rev = x.rev;
+                p.n_idx = u(@max(x.n_idx, 1));
+                p.n_rev = u(@max(x.n_rev, 1));
+            },
+            .gather => |x| {
+                p.src_mode = 2;
+                s_buf = x.s;
+                idx = x.idx;
+                p.n_idx = u(@max(x.n_idx, 1));
+            },
+            .undirected => |x| {
+                p.src_mode = 3;
+                s_buf = x.s;
+                rev = x.rev;
+                p.n_rev = u(@max(x.n_rev, 1));
+            },
+        }
         ctx.setBuf(d, 0, 0);
         ctx.setBuf(pre, 0, 1);
         ctx.setBuf(post, 0, 2);
@@ -736,6 +777,10 @@ pub const Trainer = struct {
         ctx.setBuf(self.parts, 0, 5);
         ctx.setBuf(self.params, 0, 6);
         ctx.setVal(p, 7);
+        ctx.setBuf(s_buf, 0, 8);
+        ctx.setBuf(idx, 0, 9);
+        ctx.setBuf(h2, 0, 10);
+        ctx.setBuf(rev, 0, 11);
         ctx.dispatch1(.act_bwd, n);
         if (is_prelu) {
             self.enc().sum(self.prelu_slots, prelu_slot.*, self.parts, n, self.sum_parts, false, false);
@@ -758,7 +803,13 @@ pub const Trainer = struct {
         const ctx = self.ctx;
         const drop = a.dropout > 0;
         var prelu_slot: usize = 0;
-        e.fill(self.grad, 0, l.total, 0);
+        // Every gradient is written by its first writer (W_h's and b_h's by
+        // the last message passing step, which starts from zero); with depth
+        // 1 nothing writes them.
+        if (a.depth == 1) {
+            e.fill(self.grad, l.w_h, dh * dh, 0);
+            if (l.b_h) |o| e.fill(self.grad, o, dh, 0);
+        }
 
         const n_layers = a.ffn_hidden.len + 1;
         var dy = self.d_a;
@@ -772,7 +823,7 @@ pub const Trainer = struct {
             e.colsum(self.grad, l.ffn_b[k], dy, nm, out_w, false);
             const dx = if (dy.obj == self.d_a.obj) self.d_b else self.d_a;
             try ctx.gemm(.of(dx, 0, nm, in_w), .of(dy, 0, nm, out_w), self.wm(l.ffn_w[k], out_w, in_w), .zero, null);
-            if (k > 0) self.actBwd(dx, self.f_pre[k - 1], self.f_in[k], if (drop) self.drop_f[k] else null, null, nm * in_w, &prelu_slot);
+            if (k > 0) self.actBwd(dx, .in_place, self.f_pre[k - 1], self.f_in[k], if (drop) self.drop_f[k] else null, null, .none, nm * in_w, in_w, &prelu_slot);
             dy = dx;
         }
         var dg = dy;
@@ -802,37 +853,44 @@ pub const Trainer = struct {
             e.rows2(.aggregate_bwd, dh, na);
         }
         const d_ao = self.d_atoms;
-        self.actBwd(d_ao, self.a_pre, self.a_out, if (drop) self.drop_a else null, null, na * dh, &prelu_slot);
+        self.actBwd(d_ao, .in_place, if (a.activation == .relu) self.a_out else self.a_pre, self.a_out, if (drop) self.drop_a else null, null, .none, na * dh, dh, &prelu_slot);
         try ctx.gemm(.of(self.grad, l.w_o, dh, a.d_v + dh), .transposeOf(d_ao, 0, na, dh), .of(self.cm, 0, na, a.d_v + dh), .zero, null);
         e.colsum(self.grad, l.b_o, d_ao, na, dh, false);
         // d M_v = d A_pre W_o[:, d_v:]
         const wo_m: Mat = .{ .buf = self.params, .off = l.w_o + a.d_v, .rows = dh, .cols = dh, .ld = a.d_v + dh };
         try ctx.gemm(.of(self.d_mv, 0, na, dh), .of(d_ao, 0, na, dh), wo_m, .zero, null);
+        // d H (final) [e] = d M_v[dst e], fused into the first activation
+        // pass; each later step's incoming gradient likewise.
         var dh_cur = self.d_e1;
-        e.gatherRows(dh_cur, self.d_mv, na, in.dst, ne, dh);
-        e.fill(self.d_h0, 0, ne * dh, 0);
+        var src: Source = .{ .gather = .{ .s = self.d_mv, .idx = in.dst, .n_idx = na } };
         var t = a.depth;
         while (t > 1) {
             t -= 1;
+            const first = t == a.depth - 1;
             const pre = if (a.activation == .relu) self.h[t] else self.z[t];
-            self.actBwd(dh_cur, pre, self.h[t], if (drop) self.drop_h[t] else null, self.d_h0, ne * dh, &prelu_slot);
+            self.actBwd(dh_cur, src, pre, self.h[t], if (drop) self.drop_h[t] else null, self.d_h0, if (first) .set else .add, ne * dh, dh, &prelu_slot);
             const dz = dh_cur;
-            try ctx.gemm(.of(self.grad, l.w_h, dh, dh), .transposeOf(dz, 0, ne, dh), .of(self.msg[t], 0, ne, dh), .accumulate, null);
-            if (l.b_h) |o| e.colsum(self.grad, o, dz, ne, dh, true);
+            try ctx.gemm(.of(self.grad, l.w_h, dh, dh), .transposeOf(dz, 0, ne, dh), .of(self.msg[t], 0, ne, dh), if (first) .zero else .accumulate, null);
+            if (l.b_h) |o| e.colsum(self.grad, o, dz, ne, dh, !first);
             const dm = if (dh_cur.obj == self.d_e1.obj) self.d_e2 else self.d_e1;
             try ctx.gemm(.of(dm, 0, ne, dh), .of(dz, 0, ne, dh), self.wm(l.w_h, dh, dh), .zero, null);
             const ds = self.d_atoms;
             e.gatherSum(ds, dm, ne, in.out_start, in.out_list, ne, na, dh);
-            const dhin = dz;
-            e.edgeDiff(dhin, ds, in.dst, dm, in.rev, ne, dh, na);
             if (a.undirected) {
-                e.undirected(dm, dhin, in.rev, ne, dh);
+                // d H_in = d S[dst] - d M[rev] into dz's buffer; the average
+                // (into dm's) is fused into the next activation pass.
+                e.edgeDiff(dz, ds, in.dst, dm, in.rev, ne, dh, na);
+                src = .{ .undirected = .{ .s = dz, .rev = in.rev, .n_rev = ne } };
                 dh_cur = dm;
             } else {
-                dh_cur = dhin;
+                // d H_in = d S[dst] - d M[rev], fused into the next pass,
+                // which writes into dz's buffer.
+                src = .{ .edge_diff = .{ .s = ds, .idx = in.dst, .h2 = dm, .rev = in.rev, .n_idx = na, .n_rev = ne } };
+                dh_cur = dz;
             }
         }
-        self.actBwd(dh_cur, self.h0, self.h[0], null, self.d_h0, ne * dh, &prelu_slot);
+        // The first activation (no dropout): H = tau(H_0).
+        self.actBwd(dh_cur, src, self.h0, self.h[0], null, self.d_h0, if (a.depth == 1) .set else .add, ne * dh, dh, &prelu_slot);
         try ctx.gemm(.of(self.grad, l.w_i, dh, dvde), .transposeOf(self.d_h0, 0, ne, dh), .of(self.x, 0, ne, dvde), .zero, null);
         if (l.b_i) |o| e.colsum(self.grad, o, self.d_h0, ne, dh, false);
         if (l.prelu) |o| {

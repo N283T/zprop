@@ -30,7 +30,36 @@ const profile = @import("profile.zig");
 pub const Buffer = metal.Buffer;
 pub const Diag = metal.Diag;
 
-pub const source: [:0]const u8 = @embedFile("shaders/gemm.metal") ++ "\n" ++ @embedFile("shaders/kernels.metal");
+pub const source: [:0]const u8 = @embedFile("shaders/common.metal") ++ "\n" ++ @embedFile("shaders/gemm.metal") ++ "\n" ++ @embedFile("shaders/kernels.metal");
+
+/// The shaders' `Act`: an activation with an optional residual, dropout and
+/// write-back of the pre-activation (`act_fwd`, and the products'
+/// epilogue).
+pub const ActParams = extern struct {
+    n: u32,
+    kind: u32,
+    q: f32,
+    q_from_buf: u32,
+    q_index: u32,
+    cols: u32,
+    has_res: u32,
+    has_drop: u32,
+    rate: f32,
+    key_lo: u32,
+    key_hi: u32,
+    write_x: u32 = 1,
+};
+
+/// A product's activation epilogue (`Context.gemmAct`).
+pub const Epilogue = struct {
+    /// Where the activation goes (C keeps the pre-activation, when
+    /// `params.write_x`).
+    out: Buffer,
+    res: ?Buffer = null,
+    mask: ?Buffer = null,
+    q_buf: ?Buffer = null,
+    params: ActParams,
+};
 
 /// Every kernel of the shader library.
 pub const Kernel = enum {
@@ -344,6 +373,7 @@ pub const Context = struct {
         init: u32,
         k_per_split: u32,
         splits: u32,
+        epi: u32 = 0,
     };
 
     /// `C = op(A) op(B)` (+ `bias` per column, or + C), every operand a
@@ -351,7 +381,15 @@ pub const Context = struct {
     /// fill the GPU are split along k (`splits` partial products, summed in
     /// split order by `gemm_reduce`).
     pub fn gemm(self: *Context, c: Mat, a: Mat, b: Mat, start: GemmInit, bias: ?Vec) metal.Error!void {
-        return self.gemmSplit(c, a, b, start, bias, true);
+        return self.gemmFull(c, a, b, start, bias, true, null);
+    }
+
+    /// `gemm` and then the activation `ep` of the result, in one pass when
+    /// the product is not split (as `act_fwd` over C otherwise). C must be
+    /// a whole matrix (`ld` = its width), offset 0.
+    pub fn gemmAct(self: *Context, c: Mat, a: Mat, b: Mat, start: GemmInit, bias: ?Vec, allow_split: bool, ep: Epilogue) metal.Error!void {
+        std.debug.assert(c.off == 0 and c.ld == c.cols);
+        return self.gemmFull(c, a, b, start, bias, allow_split, ep);
     }
 
     /// `gemm`; without `allow_split` every element of C is one chain of
@@ -360,6 +398,10 @@ pub const Context = struct {
     /// then does not depend on the other rows (inference uses this, so that
     /// a molecule's prediction does not depend on its batch).
     pub fn gemmSplit(self: *Context, c: Mat, a: Mat, b: Mat, start: GemmInit, bias: ?Vec, allow_split: bool) metal.Error!void {
+        return self.gemmFull(c, a, b, start, bias, allow_split, null);
+    }
+
+    fn gemmFull(self: *Context, c: Mat, a: Mat, b: Mat, start: GemmInit, bias: ?Vec, allow_split: bool, ep: ?Epilogue) metal.Error!void {
         std.debug.assert(a.cols == b.rows and c.rows == a.rows and c.cols == b.cols and !c.trans);
         std.debug.assert((start == .bias) == (bias != null));
         const M = c.rows;
@@ -390,6 +432,7 @@ pub const Context = struct {
             .init = @backingInt(start),
             .k_per_split = @intCast(@max(k_per, 1)),
             .splits = @intCast(splits),
+            .epi = @intFromBool(ep != null and splits == 1),
         };
         var ws: Buffer = c.buf;
         if (splits > 1) ws = try self.splitWorkspace(splits * M * N);
@@ -402,6 +445,15 @@ pub const Context = struct {
         if (bias) |v| e.setBuffer(v.buf, v.off * 4, 3) else e.setBuffer(c.buf, c.off * 4, 3);
         e.setBuffer(ws, 0, 4);
         e.setBytes(std.mem.asBytes(&params), 5);
+        // The epilogue's arguments (bound even when unused: Metal wants
+        // every argument of a kernel bound).
+        const no_act = std.mem.zeroes(ActParams);
+        const epa = if (params.epi != 0) ep.? else Epilogue{ .out = c.buf, .params = no_act };
+        e.setBuffer(epa.res orelse c.buf, 0, 6);
+        e.setBuffer(epa.out, 0, 7);
+        e.setBuffer(epa.mask orelse c.buf, 0, 8);
+        e.setBuffer(epa.q_buf orelse c.buf, 0, 9);
+        e.setBytes(std.mem.asBytes(&epa.params), 10);
         e.dispatchGroups(.{ .width = (N + bn - 1) / bn, .height = (M + bm - 1) / bm, .depth = @max(splits, 1) }, .{ .width = 128 });
         self.dispatched(kernel);
         if (splits > 1) {
@@ -414,6 +466,19 @@ pub const Context = struct {
             e2.dispatchThreads(.{ .width = N, .height = M }, .{ .width = 32, .height = 8 });
             self.dispatched(.gemm_reduce);
         }
+        if (ep) |x| if (params.epi == 0) {
+            // Split product: the activation as its own pass over C.
+            var p2 = x.params;
+            p2.n = @intCast(M * N);
+            const e3 = self.enc.?;
+            e3.setBuffer(x.out, 0, 0);
+            e3.setBuffer(c.buf, 0, 1);
+            e3.setBuffer(x.res orelse c.buf, 0, 2);
+            e3.setBuffer(x.mask orelse c.buf, 0, 3);
+            e3.setBuffer(x.q_buf orelse c.buf, 0, 4);
+            e3.setBytes(std.mem.asBytes(&p2), 5);
+            self.dispatch1(.act_fwd, M * N);
+        };
         self.flops += 2 * @as(f64, @floatFromInt(M)) * @as(f64, @floatFromInt(N)) * @as(f64, @floatFromInt(K));
         try self.maybeSplit();
     }

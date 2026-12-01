@@ -23,10 +23,7 @@
 // (`zig build bench-gpu`): 128 x 64, 64 x 128, 128 x 128 and BK = 32 were
 // all slower on an M4.
 
-#include <metal_stdlib>
-using namespace metal;
-
-#define UNROLL _Pragma("clang loop unroll(full)")
+// (common.metal comes first: metal_stdlib, UNROLL, the activations.)
 
 struct GemmParams {
     uint M, N, K;
@@ -36,6 +33,9 @@ struct GemmParams {
     // Split-K: this many k per split (grid z); partial products go to P.
     uint k_per_split;
     uint splits;
+    // The epilogue: C is the pre-activation, and the activation (with
+    // residual and dropout, `Act`) goes to `out2` in the same pass.
+    uint epi;
 };
 
 template <uint BM, uint BN, uint BK, uint WM, uint WN>
@@ -145,6 +145,8 @@ inline void storeTiles(threadgroup float *As, threadgroup float *Bs, uint tid, t
 template <bool TA, bool TB, uint BM, uint BN, uint BK, uint WM, uint WN>
 inline void gemmTile(device const float *A, device const float *B, device float *C, device const float *bias,
                   device float *P, constant GemmParams &p, threadgroup float *mem,
+                  device const float *res, device float *out2, device float *mask,
+                  device const float *q_buf, constant Act &ep,
                   uint3 tg, uint tid, uint sg) {
     typedef G<BM, BN, BK, WM, WN> g;
     const uint m0 = tg.y * BM, n0 = tg.x * BN;
@@ -201,6 +203,25 @@ inline void gemmTile(device const float *A, device const float *B, device float 
         buf ^= 1;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (p.epi && !split) {
+        // Activation epilogue: the simdgroup's 32 x 32 block staged in
+        // threadgroup memory (the tiles are free now), then one row at a
+        // time, a column per lane (contiguous writes).
+        threadgroup float *st = mem + sg * 32 * 32;
+        UNROLL for (uint i = 0; i < g::TM; i++) UNROLL for (uint j = 0; j < g::TN; j++)
+            simdgroup_store(acc[i][j], st + (i * 8) * 32 + j * 8, 32);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        const uint n = n0 + sn + lane;
+        if (n < p.N) {
+            for (uint r = 0; r < 32; r++) {
+                const uint m = m0 + sm + r;
+                if (m >= p.M) break;
+                const ulong at = (ulong)m * p.ldc + n;
+                out2[at] = act_element(ep, q_buf, res, C, mask, at, st[r * 32 + lane]);
+            }
+        }
+        return;
+    }
     // Store: direct when inside, else through 8 x 8 staging.
     device float *out = split ? P + (ulong)tg.z * p.M * p.N : C;
     const uint ldo = split ? p.N : p.ldc;
@@ -225,10 +246,13 @@ inline void gemmTile(device const float *A, device const float *B, device float 
     kernel void NAME(device const float *A [[buffer(0)]], device const float *B [[buffer(1)]],     \
                      device float *C [[buffer(2)]], device const float *bias [[buffer(3)]],         \
                      device float *P [[buffer(4)]], constant GemmParams &p [[buffer(5)]],           \
+                     device const float *res [[buffer(6)]], device float *out2 [[buffer(7)]],       \
+                     device float *mask [[buffer(8)]], device const float *q_buf [[buffer(9)]],     \
+                     constant Act &ep [[buffer(10)]],                                               \
                      uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
                      uint sg [[simdgroup_index_in_threadgroup]]) {                                  \
-        threadgroup float mem[2 * G<64, 64, 16, 2, 2>::MEM];                                           \
-        gemmTile<TA, TB, 64, 64, 16, 2, 2>(A, B, C, bias, P, p, mem, tg, tid, sg);                  \
+        threadgroup float mem[2 * G<64, 64, 16, 2, 2>::MEM];                                       \
+        gemmTile<TA, TB, 64, 64, 16, 2, 2>(A, B, C, bias, P, p, mem, res, out2, mask, q_buf, ep, tg, tid, sg); \
     }
 
 GEMM_KERNEL(gemm_nn, false, false)

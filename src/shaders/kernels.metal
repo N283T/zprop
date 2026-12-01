@@ -5,11 +5,8 @@
 // order, so a kernel gives the same bits on every run. Every index is
 // checked against the sizes it is given.
 
-#include <metal_stdlib>
-using namespace metal;
-
-// The CPU code does not fuse a multiply and an add; neither does this file.
-#pragma METAL fp contract(off)
+// (common.metal comes first: metal_stdlib, fp contract(off), the
+// activations and the dropout hash.)
 
 // --- small helpers -------------------------------------------------------
 
@@ -68,66 +65,7 @@ kernel void concat_rows(device float *out [[buffer(0)]], device const float *A [
     out[(ulong)r * w + c] = c < p.wa ? A[(ulong)r * p.wa + c] : B[(ulong)r * p.wb + (c - p.wa)];
 }
 
-// --- activations and dropout ------------------------------------------------
-
-// kind: 0 relu, 1 leaky relu / prelu (slope q), 2 elu (alpha q), 3 tanh,
-// 4 selu, 5 prelu with one slope per column (q_buf[col]).
-struct Act {
-    uint n;
-    uint kind;
-    float q;
-    uint q_from_buf;   // slope from q_buf[q_index] (trained PReLU)
-    uint q_index;
-    uint cols;         // kind 5
-    uint has_res;
-    uint has_drop;
-    float rate;
-    uint key_lo, key_hi;
-    // Write the pre-activation back to x (with has_res); ReLU's backward
-    // pass reads the output instead (x > 0 exactly when relu(x) > 0).
-    uint write_x;
-};
-
-inline float act_of(uint kind, float q, float x) {
-    switch (kind) {
-        case 0: return x > 0.0f ? x : 0.0f;
-        case 1: case 5: return x > 0.0f ? x : x * q;
-        case 2: return x > 0.0f ? x : q * (exp(x) - 1.0f);
-        case 3: return precise::tanh(x);
-        default: {
-            const float scale = 1.0507009873554804934193349852946f;
-            const float alpha = 1.6732632423543772848170429916717f;
-            return x > 0.0f ? scale * x : scale * alpha * (exp(x) - 1.0f);
-        }
-    }
-}
-
-inline float grad_of(uint kind, float q, float x, float y) {
-    switch (kind) {
-        case 0: return x > 0.0f ? 1.0f : 0.0f;
-        case 1: case 5: return x > 0.0f ? 1.0f : q;
-        case 2: return x > 0.0f ? 1.0f : y + q;
-        default: return 1.0f - y * y;
-    }
-}
-
-inline ulong splitmix(ulong x) {
-    x = x + 0x9e3779b97f4a7c15ul;
-    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ul;
-    x = (x ^ (x >> 27)) * 0x94d049bb133111ebul;
-    return x ^ (x >> 31);
-}
-
-// rng.Dropout.uniform: the same masks as the CPU.
-inline float dropout_uniform(ulong key, ulong i) {
-    const ulong h = splitmix(key + i * 0xd1b54a32d192ed03ul);
-    return float(h >> 40) * 0x1p-24f;
-}
-
-inline float slope(constant Act &p, device const float *q_buf, uint i) {
-    if (p.kind == 5) return q_buf[i % p.cols];
-    return p.q_from_buf ? q_buf[p.q_index] : p.q;
-}
+// --- activations and dropout (helpers in common.metal) ------------------
 
 // x = res + x (when has_res, written back: the pre-activation), out =
 // drop(act(x)), mask = the dropout factors.
@@ -158,20 +96,47 @@ struct ActBwd {
     uint q_from_buf;
     uint q_index;
     uint has_mask;
-    uint has_acc;
+    // 0: no residual; 1: acc = d + acc; 2: acc = d (its first writer).
+    uint acc_mode;
     uint prelu;   // write each element's share of the PReLU gradient to parts
+    // Where the incoming gradient comes from (element i = row e, column c
+    // of a w-wide matrix): 0 d[i] itself; 1 s[idx e] - h2[rev e] (the
+    // message passing's backward step); 2 s[idx e] (a gather); 3
+    // (s[e] + s[rev e]) / 2 (the undirected average). Fusing these into
+    // the activation's backward pass saves writing and reading d.
+    uint src_mode;
+    uint w;
+    uint n_idx;   // rows of s (for idx)
+    uint n_rev;   // rows of h2 and s (for rev)
 };
 
-// d = d * mask; parts[i] = (x <= 0 or NaN) ? x * d : 0; d = d * act'(x);
-// acc = d + acc (when has_acc).
+// g = incoming gradient (src_mode); g = g * mask; parts[i] = (x <= 0 or
+// NaN) ? x * g : 0; d[i] = g * act'(x); acc as acc_mode says.
 kernel void act_bwd(device float *d [[buffer(0)]], device const float *pre [[buffer(1)]],
                     device const float *post [[buffer(2)]], device const float *mask [[buffer(3)]],
                     device float *acc [[buffer(4)]], device float *parts [[buffer(5)]],
                     device const float *q_buf [[buffer(6)]], constant ActBwd &p [[buffer(7)]],
+                    device const float *s [[buffer(8)]], device const uint *idx [[buffer(9)]],
+                    device const float *h2 [[buffer(10)]], device const uint *rev [[buffer(11)]],
                     uint i [[thread_position_in_grid]]) {
     if (i >= p.n) return;
     const float q = p.q_from_buf ? q_buf[p.q_index] : p.q;
-    float g = d[i];
+    float g;
+    if (p.src_mode == 0) {
+        g = d[i];
+    } else {
+        const uint e = i / p.w, c = i % p.w;
+        if (p.src_mode == 1) {
+            const uint a = min(idx[e], p.n_idx - 1), r = min(rev[e], p.n_rev - 1);
+            g = s[(ulong)a * p.w + c] - h2[(ulong)r * p.w + c];
+        } else if (p.src_mode == 2) {
+            const uint a = min(idx[e], p.n_idx - 1);
+            g = s[(ulong)a * p.w + c];
+        } else {
+            const uint r = min(rev[e], p.n_rev - 1);
+            g = (s[i] + s[(ulong)r * p.w + c]) / 2.0f;
+        }
+    }
     if (p.has_mask) g = g * mask[i];
     const float x = pre[i];
     if (p.prelu) parts[i] = !(x > 0.0f) ? x * g : 0.0f;
@@ -181,7 +146,8 @@ kernel void act_bwd(device float *d [[buffer(0)]], device const float *pre [[buf
     if (p.kind == 2 || p.kind == 3) y = p.has_mask ? act_of(p.kind, q, x) : post[i];
     g = g * grad_of(p.kind, q, x, y);
     d[i] = g;
-    if (p.has_acc) acc[i] = g + acc[i];
+    if (p.acc_mode == 1) acc[i] = g + acc[i];
+    else if (p.acc_mode == 2) acc[i] = g;
 }
 
 // --- message passing -------------------------------------------------------
