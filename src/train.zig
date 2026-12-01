@@ -879,3 +879,97 @@ test "learning rate schedule" {
     try testing.expectApproxEqRel(@as(f64, 1.115884e-4), f(34), 1e-6);
     try testing.expectApproxEqRel(@as(f64, 1e-4), f(35), 1e-12);
 }
+
+test "GPU validation (evaluateGpu, eval-mode batch norm) against the CPU's evaluate" {
+    const gpa = testing.allocator;
+    var diag: gpu.Diag = .{};
+    const ctx = gpu.Context.init(gpa, &diag) catch |err| {
+        if (err == error.MetalUnavailable) return error.SkipZigTest;
+        return err;
+    };
+    defer ctx.deinit();
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const team = try Team.init(gpa, threaded.io(), 2);
+    defer team.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Molecules with and without bonds; 23 rows, batches of 5 (a short
+    // last batch).
+    const smiles = [_][]const u8{ "CCO", "c1ccccc1O", "[Na+]", "C", "CC(=O)N[C@@H](C)C(=O)O", "C#N", "OB(O)c1ccc(F)cc1", "O", "CCCCCCCCCC", "c1ccc2ccccc2c1", "C1CC1", "[NH4+].[Cl-]", "CS(=O)(=O)N", "FC(F)(F)c1ccccc1", "N", "CCN(CC)CC", "O=C(O)c1ccccc1", "C=CC=C", "ClCCl", "c1ccncc1", "CC(C)(C)O", "S", "CC#CC" };
+    var graphs: [smiles.len]featurize.MolGraph = undefined;
+    for (&graphs, smiles) |*g, s| g.* = try featurize.fromSmiles(gpa, s, .v2, .{}, null);
+    defer for (&graphs) |*g| g.deinit(gpa);
+    var log_buf: [256]u8 = undefined;
+    var log: std.Io.Writer = .fixed(&log_buf);
+    var prng: std.Random.DefaultPrng = .init(4);
+    const r = prng.random();
+    const tasks = [_]net.Task{ .regression, .classification, .multiclass };
+    for (tasks) |task| {
+        const t: usize = 2;
+        const n_classes: usize = if (task == .multiclass) 3 else 0;
+        const y = try arena.alloc(f32, smiles.len * t);
+        for (y, 0..) |*v, i| {
+            v.* = switch (task) {
+                .regression => @floatCast(r.floatNorm(f64)),
+                .classification => if (r.boolean()) 1 else 0,
+                .multiclass => @floatFromInt(r.uintLessThan(u32, 3)),
+            };
+            if (i % 7 == 3) v.* = std.math.nan(f32);
+        }
+        const w = try arena.alloc(f32, smiles.len);
+        for (w) |*v| v.* = 0.5 + r.float(f32);
+        const data: Dataset = .{ .graphs = &graphs, .y = y, .w = w, .t = t };
+        const rows = try arena.alloc(u32, smiles.len);
+        for (rows, 0..) |*x, i| x.* = @intCast(i);
+        const metric = metrics_mod.Metric.default(task);
+        const settings: Settings = .{
+            .arch = .{ .d_v = 72, .d_e = 14, .d_h = 33, .depth = 3, .batch_norm = true, .ffn_hidden = &.{17}, .task = task, .n_tasks = t, .n_classes = n_classes },
+            .batch_size = 5,
+            .metrics = &.{metric},
+            .pytorch_seed = 1,
+            .task_weights = &.{ 1, 0.5 },
+            .output_columns = &.{ "a", "b" },
+        };
+        var rep = try Replicate.init(.{ .gpa = gpa, .arena = arena, .team = team, .log = &log, .gpu = ctx }, &data, .{ .train = rows, .val = rows, .@"test" = &.{} }, &settings, 0);
+        const a = settings.arch;
+        const params = try arena.alloc(f32, rep.layout.total);
+        net.initParams(a, rep.layout, params, 7);
+        // Batch-norm statistics away from (0, 1), as after training.
+        const mean = try arena.alloc(f32, a.d_h);
+        const variance = try arena.alloc(f32, a.d_h);
+        for (mean, variance, params[rep.layout.bn_w.?..][0..a.d_h]) |*mm, *vv, *gm| {
+            mm.* = r.float(f32) - 0.5;
+            vv.* = 0.2 + r.float(f32);
+            gm.* = 0.5 + r.float(f32);
+        }
+        var bn: net.BnState(f32) = .{ .mean = mean, .variance = variance };
+        var cache = try net.Cache(f32).init(gpa, a, team.count());
+        defer cache.deinit();
+        var batcher = Batcher.init(a.d_v, a.d_e);
+        defer batcher.deinit(gpa);
+        const the_net: net.Net(f32) = .{ .arch = a, .layout = rep.layout, .team = team };
+        const kind = loss_mod.Kind.forTask(task);
+        const ev_c = try rep.evaluate(&the_net, params, &bn, &cache, &batcher, rows, rep.y_scaled, kind);
+        defer gpa.free(ev_c.preds);
+        defer gpa.free(ev_c.targets);
+        var tr = try gpu_train.Trainer.init(ctx, gpa, a, rep.layout, try rep.gpuBounds(), 1, settings.task_weights);
+        defer tr.deinit();
+        try tr.setParams(params, mean, variance);
+        try tr.reserveEval(rows.len);
+        const ev_g = try rep.evaluateGpu(&tr, &batcher, rows, rep.y_scaled, kind);
+        defer gpa.free(ev_g.preds);
+        defer gpa.free(ev_g.targets);
+        // One forward pass in f32: the products and gathers are the CPU's
+        // arithmetic, batch norm too; sigmoid, softmax and the losses'
+        // exp/log are Metal's. A few ulps, so 1e-5 relative is ample and a
+        // wrong pass is off by far more.
+        try testing.expect(std.mem.eql(u8, std.mem.sliceAsBytes(ev_c.targets), std.mem.sliceAsBytes(ev_g.targets)));
+        try testing.expect(@abs(ev_g.loss - ev_c.loss) <= 1e-5 * @abs(ev_c.loss));
+        for (ev_c.preds, ev_g.preds) |c, g| try testing.expect(@abs(g - c) <= 1e-6 + 1e-5 * @abs(c));
+        const m_c = try metrics_mod.pooled(gpa, metric, ev_c.data(t, a));
+        const m_g = try metrics_mod.pooled(gpa, metric, ev_g.data(t, a));
+        try testing.expect(@abs(m_g - m_c) <= 1e-5 * @max(1, @abs(m_c)));
+    }
+}

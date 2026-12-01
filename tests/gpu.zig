@@ -708,3 +708,190 @@ test "GPU training steps (Adam, clipping, batch norm, a batch without targets) a
         }
     }
 }
+
+const model_mod = zp.model;
+const tensor = zp.tensor;
+
+const ModelSpec = struct {
+    name: []const u8,
+    mp: model_mod.MessagePassing = .bond,
+    d_h: usize,
+    depth: usize = 3,
+    bias: bool = false,
+    undirected: bool = false,
+    tau: enum { relu, leaky, prelu_cols, elu, tanh, selu } = .relu,
+    agg: enum { mean, sum, norm, attentive } = .norm,
+    bn: bool = false,
+    scale: bool = false,
+    hidden: []const usize = &.{},
+    head: model_mod.Predictor = .regression,
+    n_tasks: usize = 2,
+    n_classes: usize = 0,
+    /// Every function the model uses is the CPU's arithmetic on the GPU too
+    /// (no exp, tanh or log on the GPU): the outputs must be the same bits.
+    exact: bool = false,
+};
+
+fn randomSlice(a: Allocator, r: std.Random, n: usize, scale: f32) ![]f32 {
+    const x = try a.alloc(f32, n);
+    for (x) |*v| v.* = (r.float(f32) - 0.5) * 2 * scale;
+    return x;
+}
+
+fn makeModel(gpa: Allocator, r: std.Random, s: ModelSpec) !model_mod.Model {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+    const d_v: usize = 72;
+    const d_e: usize = 14;
+    const lin = struct {
+        fn f(al: Allocator, rr: std.Random, in: usize, out: usize, bias: bool) !tensor.Linear {
+            const sc = 1 / @sqrt(@as(f32, @floatFromInt(in)));
+            return tensor.Linear.init(al, in, out, try randomSlice(al, rr, in * out, sc), if (bias) try randomSlice(al, rr, out, sc) else null);
+        }
+    }.f;
+    const act = struct {
+        fn f(al: Allocator, rr: std.Random, k: @TypeOf(s.tau), width: usize) !tensor.Activation {
+            return switch (k) {
+                .relu => .relu,
+                .leaky => .{ .leaky_relu = 0.1 },
+                .prelu_cols => .{ .prelu = try randomSlice(al, rr, width, 0.5) },
+                .elu => .{ .elu = 0.7 },
+                .tanh => .tanh,
+                .selu => .selu,
+            };
+        }
+    }.f;
+    var m: model_mod.Model = undefined;
+    m.atom_mode = .v2;
+    m.message_passing = s.mp;
+    m.d_v = d_v;
+    m.d_e = d_e;
+    m.d_h = s.d_h;
+    m.depth = s.depth;
+    m.undirected = s.undirected;
+    m.tau = try act(a, r, s.tau, s.d_h);
+    m.W_i = try lin(a, r, if (s.mp == .bond) d_v + d_e else d_v, s.d_h, s.bias);
+    m.W_h = try lin(a, r, if (s.mp == .bond) s.d_h else s.d_h + d_e, s.d_h, s.bias);
+    m.W_o = try lin(a, r, d_v + s.d_h, s.d_h, true);
+    m.V_scale = null;
+    m.E_scale = null;
+    if (s.scale) {
+        m.V_scale = .{ .mean = try randomSlice(a, r, d_v, 0.3), .scale = try randomSlice(a, r, d_v, 0.1) };
+        for (m.V_scale.?.scale) |*x| x.* = 1 + x.*;
+        m.E_scale = .{ .mean = try randomSlice(a, r, d_e, 0.3), .scale = try randomSlice(a, r, d_e, 0.1) };
+        for (m.E_scale.?.scale) |*x| x.* = 1 + x.*;
+    }
+    m.agg = switch (s.agg) {
+        .mean => .mean,
+        .sum => .sum,
+        .norm => .{ .norm = 37 },
+        .attentive => .{ .attentive = try lin(a, r, s.d_h, 1, true) },
+    };
+    m.bn = null;
+    if (s.bn) {
+        const al = try randomSlice(a, r, s.d_h, 1);
+        for (al) |*x| x.* += 1.5;
+        m.bn = .{ .alpha = al, .beta = try randomSlice(a, r, s.d_h, 0.5) };
+    }
+    const per = s.head.valuesPerTask(s.n_classes);
+    const ffn_per: usize = switch (s.head) {
+        .regression, .classification, .spectral => 1,
+        .mve, .quantile, .classification_dirichlet => 2,
+        .evidential => 4,
+        .multiclass, .multiclass_dirichlet => s.n_classes,
+    };
+    _ = per;
+    const ffn = try a.alloc(tensor.Linear, s.hidden.len + 1);
+    var in = s.d_h;
+    for (ffn, 0..) |*l, k| {
+        const out = if (k < s.hidden.len) s.hidden[k] else s.n_tasks * ffn_per;
+        l.* = try lin(a, r, in, out, true);
+        in = out;
+    }
+    m.ffn = ffn;
+    m.ffn_act = try act(a, r, if (s.tau == .prelu_cols) .leaky else s.tau, 1);
+    m.predictor = s.head;
+    m.n_tasks = s.n_tasks;
+    m.n_classes = s.n_classes;
+    m.spectral_activation = .softplus;
+    m.out_mean = null;
+    m.out_scale = null;
+    if (s.head == .regression or s.head == .mve) {
+        m.out_mean = try randomSlice(a, r, s.n_tasks, 2);
+        m.out_scale = try randomSlice(a, r, s.n_tasks, 1);
+        for (m.out_scale.?) |*x| x.* = 1.5 + x.*;
+    }
+    m.output_columns = null;
+    m.arena = arena;
+    return m;
+}
+
+test "GPU inference (gpu_model) against model.zig: odd widths, atom message passing, attentive, batch norm, no bonds" {
+    const gpa = std.testing.allocator;
+    const ctx = try openGpu(gpa);
+    defer ctx.deinit();
+    const specs = [_]ModelSpec{
+        .{ .name = "d_h 7, bias, relu, norm", .d_h = 7, .bias = true, .hidden = &.{5}, .exact = true },
+        .{ .name = "d_h 1, undirected, leaky, sum, bn", .d_h = 1, .undirected = true, .tau = .leaky, .agg = .sum, .bn = true, .head = .classification, .exact = false },
+        .{ .name = "atom mp, d_h 65, prelu per column, mean", .mp = .atom, .d_h = 65, .bias = true, .tau = .prelu_cols, .agg = .mean, .hidden = &.{ 65, 3 }, .head = .multiclass, .n_classes = 3 },
+        .{ .name = "attentive, tanh, mve, scaling", .d_h = 7, .tau = .tanh, .agg = .attentive, .head = .mve, .scale = true },
+        .{ .name = "d_h 65, selu, spectral, depth 1", .d_h = 65, .depth = 1, .tau = .selu, .head = .spectral, .n_tasks = 4 },
+        .{ .name = "atom mp, undirected, elu, bn, evidential", .mp = .atom, .d_h = 7, .undirected = true, .tau = .elu, .bn = true, .head = .evidential },
+        .{ .name = "d_h 65, relu, bn, regression", .d_h = 65, .bn = true, .hidden = &.{ 7, 1 }, .exact = true },
+    };
+    const smiles = [_][]const u8{ "CCO", "c1ccccc1O", "[Na+]", "C", "CC(=O)N[C@@H](C)C(=O)O", "C#N", "OB(O)c1ccc(F)cc1", "O", "CCCCCCCCCC", "c1ccc2ccccc2c1", "C1CC1", "[NH4+].[Cl-]" };
+    var graphs: [smiles.len]?zp.featurize.MolGraph = undefined;
+    for (&graphs, smiles) |*g, s| g.* = try zp.featurize.fromSmiles(gpa, s, .v2, .{}, null);
+    defer for (&graphs) |*g| g.*.?.deinit(gpa);
+    // A batch of molecules without bonds only.
+    const no_bonds = [_]?zp.featurize.MolGraph{ graphs[2], graphs[3], graphs[7] };
+    var prng: std.Random.DefaultPrng = .init(21);
+    const r = prng.random();
+    for (specs) |spec| {
+        var m = try makeModel(gpa, r, spec);
+        defer m.deinit();
+        var gm = try zp.gpu_model.Model.init(ctx, gpa, &m);
+        defer gm.deinit();
+        var runner = zp.gpu_model.Runner.init(ctx, gpa, m.d_v, m.d_e);
+        defer runner.deinit();
+        for ([_][]const ?zp.featurize.MolGraph{ &graphs, &no_bonds }) |gs| {
+            for ([_]?i64{ null, 0, 1, -1 }) |idx| {
+                const width = if (idx) |i| m.encodingSize(i) else m.outputSize();
+                const cpu = try gpa.alloc(f32, gs.len * width);
+                defer gpa.free(cpu);
+                const gpu_out = try gpa.alloc(f32, gs.len * width);
+                defer gpa.free(gpu_out);
+                // CPU in batches of 4, the GPU in batches of 3.
+                var ws: model_mod.Workspace = .{};
+                defer ws.deinit(gpa);
+                var bg = zp.featurize.BatchGraph.init(m.d_v, m.d_e);
+                defer bg.deinit(gpa);
+                var lo: usize = 0;
+                while (lo < gs.len) : (lo += 4) {
+                    const hi = @min(lo + 4, gs.len);
+                    bg.clear();
+                    for (gs[lo..hi]) |*g| try bg.append(gpa, &g.*.?);
+                    if (idx) |i| {
+                        try model_mod.encode(&m, gpa, &ws, &bg, i, cpu[lo * width .. hi * width]);
+                    } else {
+                        try model_mod.predict(&m, gpa, &ws, &bg, cpu[lo * width .. hi * width]);
+                    }
+                }
+                try runner.run(&gm, gs, 3, idx, width, gpu_out);
+                for (cpu, gpu_out) |c, g| {
+                    if (spec.exact) {
+                        try std.testing.expectEqual(c, g);
+                    } else {
+                        // Metal's exp, tanh and log against Zig's: a few
+                        // ulps per call, a few calls deep.
+                        if (!(@abs(g - c) <= 1e-5 + 1e-4 * @abs(c))) {
+                            std.debug.print("{s} index {?d}: cpu {e} gpu {e}\n", .{ spec.name, idx, c, g });
+                            return error.GpuInferenceMismatch;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
