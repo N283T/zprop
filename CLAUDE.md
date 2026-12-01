@@ -126,7 +126,7 @@ type (`7 + @min(x, 6)` is a `u3` and overflows): cast first.
   error text), `Encoder`, `AutoreleasePool`, `residentBytes`
 - `src/gpu.zig` — `Context`: the device, every kernel's pipeline (`Kernel`,
   built at start), command buffers in flight with sequence numbers
-  (`begin`, `commit`, `waitSeq`, `drain`, `retire`), products (`gemm`,
+  (`begin`, `commit`, `waitSeq`, `drain`, `replaceBuffer`), products (`gemm`,
   `gemmSplit` without split-K, `gemmAct` with an activation epilogue),
   splitting of long command buffers (`split_flops`),
   `ZCHEMPROP_GPU_KERNEL_TIMES=1` (each dispatch in its own command buffer,
@@ -165,7 +165,7 @@ type (`7 + @min(x, 6)` is a `u3` and overflows): cast first.
   trainings, same bytes), `chemprop` (GPU-trained `best.pt` in chemprop,
   `strict=True`), `learning` (held-out quality over seeds)
 - `scripts/compare_exact.py` — the CPU track against another binary, every
-  output byte for byte (65 commands)
+  output byte for byte (71 commands)
 - `scripts/bench_gpu.py` — whole commands, CPU against GPU
 
 ## Conventions
@@ -198,8 +198,10 @@ type (`7 + @min(x, 6)` is a `u3` and overflows): cast first.
   Every command buffer is retained until waited for and its status checked
   (`Context.waitSeq`, `drain`); a failure is an error with Metal's text,
   never a silent fallback. Command buffers do not retain buffers: free or
-  replace a buffer only after `drain`, or hand it to `Context.retire`. The
-  CPU writes a shared buffer only when no command buffer in flight reads it
+  replace one only through `Context.replaceBuffer` (it keeps the old buffer
+  until the next full `drain`; on an error the old one stays alive), free one
+  only after `drain`. The CPU writes a shared buffer only when no command
+  buffer in flight reads it
   (inputs are double-buffered; `Inputs.last_use`). Every `begin`/`commit`
   is one autorelease pool; objects from `new...`/`alloc` are released
   exactly once. Long work is split into command buffers of about 35 ms

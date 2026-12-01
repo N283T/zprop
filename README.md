@@ -399,23 +399,42 @@ RMSE and R2, PR AUC and accuracy too; none differs by more than 1.2 sd.)
 
 ### When to use the GPU
 
-On an M4 (10-core GPU, the same memory as the CPU) the GPU trains 1.5 to
-1.8 times faster than the CPU with all its threads, for every model size
-measured, and predicts 1.1 to 1.3 times faster with 300-wide models and
-1.75 times faster with 2048-wide ones (tables under "Speed"). The CPU's
-matrix products already run on the M4's matrix unit (SME) at 1.2 to 1.8
-TFLOP/s; the GPU's reach 2 to 3 TFLOP/s in float32, and the rest of a step
-is bound by memory bandwidth, which the two share. So:
+On an M4 (10-core GPU, the same memory as the CPU) the GPU trains 1.1 to
+1.9 times faster than the CPU with all its threads in every case measured
+(1.5 to 1.9 times for default-sized models, at any batch size from 8 to
+1024; only a 32-wide model, which is over in 0.16 s, gains just 7%). For
+prediction it wins only when there is enough work: 1.1 to 1.3 times faster
+with the 300-wide default model from 20,000 molecules on, 1.7 times with
+1024-wide and wider models (tables under "Speed"). The CPU's matrix
+products already run on the M4's matrix unit (SME) at 1.2 to 1.8 TFLOP/s;
+the GPU's reach 2 to 3 TFLOP/s in float32, and the rest of a step is bound
+by memory bandwidth, which the two share. So:
 
-- use `--accelerator mps` for training (any size) and for prediction with
-  wide models;
+- use `--accelerator mps` for training (any size) and for prediction of
+  tens of thousands of molecules or more, or with wide models;
 - use the CPU when you need results that are the same bytes on every
-  machine and for every thread count, or when the GPU is busy with other
-  work;
-- for very small jobs it makes no difference: opening the GPU and compiling
-  the shaders adds about 0.03 s once Metal has cached the compiled shaders
-  (a 100-molecule prediction: 0.02 s on the CPU, 0.04 s on the GPU; 300
-  molecules, 3 epochs of training: 0.13 s on both).
+  machine and for every thread count;
+- use the CPU for prediction of small jobs, narrow models and small
+  batches. Opening the GPU and compiling the shaders adds about 0.03 s once
+  Metal has cached the compiled shaders, and the GPU's per-batch cost does
+  not shrink with the batch. Measured on an idle M4 (median of three):
+
+  | prediction | CPU | GPU | CPU / GPU |
+  |---|---|---|---|
+  | 100 molecules, d_h 300 | 0.02 s | 0.05 s | 0.40x |
+  | 1,000 molecules, d_h 300 | 0.06 s | 0.08 s | 0.70x |
+  | 20,000 molecules, d_h 32 | 0.22 s | 0.28 s | 0.77x |
+  | 20,000 molecules, d_h 64 | 0.27 s | 0.29 s | 0.93x |
+  | 20,000 molecules, d_h 300, `-b 16` | 0.76 s | 0.86 s | 0.88x |
+  | 20,000 molecules, d_h 300, `-b 1` | 1.19 s | 4.61 s | 0.26x |
+  | 20,000 molecules, d_h 300, `-b 1024` | 0.98 s | 0.79 s | 1.25x |
+
+  (300 molecules, 3 epochs of training: 0.13 s on both.)
+- the GPU is much less sensitive to a busy CPU (single runs): training
+  20,000 molecules (5 epochs, default model) takes 11.8 s on the CPU and
+  6.7 s on the GPU alone, but 55.8 s on the CPU and 7.3 s on the GPU next
+  to ten busy loops. Two GPU runs at once share the GPU (12.0 s for both,
+  as one after the other).
 
 Larger Apple GPUs (Pro, Max) have more cores and more memory bandwidth
 than the M4 used here; they have not been measured.
