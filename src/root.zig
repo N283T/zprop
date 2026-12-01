@@ -23,6 +23,9 @@ pub const loss = @import("loss.zig");
 pub const metrics = @import("metrics.zig");
 pub const train = @import("train.zig");
 pub const writer = @import("writer.zig");
+pub const profile = @import("profile.zig");
+pub const metal = @import("metal.zig");
+pub const gpu = @import("gpu.zig");
 
 test {
     _ = featurize;
@@ -41,4 +44,7 @@ test {
     _ = metrics;
     _ = train;
     _ = writer;
+    _ = profile;
+    _ = metal;
+    _ = gpu;
 }

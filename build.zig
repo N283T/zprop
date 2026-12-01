@@ -39,6 +39,19 @@ pub fn build(b: *std.Build) void {
     run_bench.addPassthruArgs();
     b.step("bench-gemm", "Time the matrix products of a training step").dependOn(&run_bench.step);
 
+    const bench_gpu = b.addExecutable(.{
+        .name = "bench-gpu",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench_gpu.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zchemprop", .module = lib }},
+        }),
+    });
+    const run_bench_gpu = b.addRunArtifact(bench_gpu);
+    run_bench_gpu.addPassthruArgs();
+    b.step("bench-gpu", "Time the GPU matrix products").dependOn(&run_bench_gpu.step);
+
     const test_filters = b.option([]const []const u8, "test-filter", "Run only the tests whose names contain this text") orelse &.{};
     const test_step = b.step("test", "Run the unit tests and the fixture tests");
     const lib_tests = b.addTest(.{ .root_module = lib, .filters = test_filters });

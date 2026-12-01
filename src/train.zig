@@ -24,6 +24,7 @@ const rng = @import("rng.zig");
 const writer = @import("writer.zig");
 const model_mod = @import("model.zig");
 const Team = @import("team.zig").Team;
+const profile = @import("profile.zig");
 
 pub const Tracking = union(enum) {
     val_loss,
@@ -113,6 +114,8 @@ pub const Env = struct {
     quiet: bool = false,
     /// Record a `Trace` of every model (for the comparisons with chemprop).
     trace: bool = false,
+    /// `--profile`: time per phase.
+    prof: ?*profile.Profile = null,
 };
 
 /// What the comparison with chemprop's instrumented run looks at: the
@@ -390,7 +393,9 @@ pub const Replicate = struct {
         defer cache.deinit();
         var batcher = Batcher.init(a.d_v, a.d_e);
         defer batcher.deinit(gpa);
-        const the_net: net.Net(f32) = .{ .arch = a, .layout = l, .team = env.team };
+        const the_net: net.Net(f32) = .{ .arch = a, .layout = l, .team = env.team, .prof = env.prof };
+        // Validation is timed as a whole.
+        const eval_net: net.Net(f32) = .{ .arch = a, .layout = l, .team = env.team };
         const kind = loss_mod.Kind.forTask(a.task);
         const d_out_buf = try gpa.alloc(f32, s.batch_size * a.nOut());
         defer gpa.free(d_out_buf);
@@ -434,21 +439,27 @@ pub const Replicate = struct {
                 const hi = @min(lo + s.batch_size, self.order.len);
                 const br = batch_rows[0 .. hi - lo];
                 for (br, self.order[lo..hi]) |*r, pos| r.* = self.sets.train[pos];
+                const t_batch = profile.start(env.prof);
                 const g = try batcher.fill(gpa, self.data, br, self.y_scaled);
+                profile.stop(env.prof, .batch, t_batch);
                 const opt: net.Net(f32).Options = .{ .mode = .train, .dropout = if (a.dropout > 0) dropout.at(step, 0) else null };
                 const out = try the_net.forward(params, &bn, g, &cache, opt);
                 const d_out = d_out_buf[0 .. g.n_mols * a.nOut()];
+                const t_loss = profile.start(env.prof);
                 const ls = loss_mod.compute(f32, kind, out, batcher.y.items, batcher.w.items, s.task_weights, a.n_classes, d_out);
+                profile.stop(env.prof, .loss, t_loss);
                 if (ls.count == 0 and !warned_empty) {
                     warned_empty = true;
                     env.log.print("zchemprop: a training batch has no target values; its gradient is taken as 0 (chemprop's loss would be NaN)\n", .{}) catch {};
                 }
                 epoch_loss.add(ls);
                 try the_net.backward(params, grad, g, &cache, d_out, opt);
+                const t_opt = profile.start(env.prof);
                 if (s.grad_clip) |c| _ = clipGradients(grad, c);
                 lr = learningRate(step, warmup, cooldown, s.init_lr, s.max_lr, s.final_lr);
                 step += 1;
                 adamStepTeam(env.team, params, grad, m1, m2, step, lr);
+                profile.stop(env.prof, .optimizer, t_opt);
                 if (trace) |tr| {
                     try tr.lr.append(arena, lr);
                     try tr.loss.append(arena, ls.value());
@@ -466,7 +477,9 @@ pub const Replicate = struct {
             };
             var monitored: f64 = train_loss;
             if (has_val) {
-                const ev = try self.evaluate(&the_net, params, &bn, &cache, &batcher, self.sets.val, self.y_scaled, kind);
+                const t_val = profile.start(env.prof);
+                defer profile.stop(env.prof, .validation, t_val);
+                const ev = try self.evaluate(&eval_net, params, &bn, &cache, &batcher, self.sets.val, self.y_scaled, kind);
                 row.val_loss = ev.loss;
                 for (s.metrics, row.metrics) |mt, *v| v.* = try metrics_mod.pooled(gpa, mt, ev.data(self.data.t, a));
                 gpa.free(ev.preds);
@@ -525,7 +538,11 @@ pub const Replicate = struct {
             .test_task_scores = try arena.alloc([]f64, s.metrics.len),
             .trace = trace,
         };
-        if (self.sets.@"test".len > 0) try self.testModel(&result);
+        if (self.sets.@"test".len > 0) {
+            const t_test = profile.start(env.prof);
+            defer profile.stop(env.prof, .test_predictions, t_test);
+            try self.testModel(&result);
+        }
         return result;
     }
 

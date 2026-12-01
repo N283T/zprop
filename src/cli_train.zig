@@ -77,6 +77,7 @@ pub const usage =
     \\  -n, --num-workers N            accepted, no effect
     \\  -q                             no per-epoch log
     \\  --timing                       featurization and training time
+    \\  --profile                      time per phase (data, products, losses, ...)
     \\  --trace                        for testing: model_J/init.pt (initial
     \\                                 weights) and model_J/trace.json (batch
     \\                                 orders, per-step learning rate and loss)
@@ -157,6 +158,7 @@ const Options = struct {
     threads: usize = 0,
     quiet: bool = false,
     timing: bool = false,
+    profile: bool = false,
     trace: bool = false,
     save_smiles_splits: bool = false,
     perturb_init: ?u64 = null,
@@ -366,6 +368,8 @@ fn parseArgs(cli: *Cli, args: []const [:0]const u8, o: *Options) !bool {
             o.quiet = true;
         } else if (eqlAny(a, &.{"--timing"})) {
             o.timing = true;
+        } else if (eqlAny(a, &.{"--profile"})) {
+            o.profile = true;
         } else if (eqlAny(a, &.{"--save-smiles-splits"})) {
             o.save_smiles_splits = true;
         } else if (eqlAny(a, &.{"--trace"})) {
@@ -879,7 +883,10 @@ pub fn run(cli: *Cli, args: []const [:0]const u8) !u8 {
     var o: Options = .{};
     if (try parseArgs(cli, args, &o)) return 0;
     const t_start = Io.Clock.Timestamp.now(io, .awake);
+    var prof_state = zp.profile.Profile.init(io);
+    const prof: ?*zp.profile.Profile = if (o.profile) &prof_state else null;
 
+    const t_read = zp.profile.start(prof);
     const tbl = try readTable(cli, &o);
     const n = tbl.rows.len;
     const t = tbl.target_cols.len;
@@ -901,10 +908,13 @@ pub fn run(cli: *Cli, args: []const [:0]const u8) !u8 {
     };
 
     const sets = try makeSplits(cli, &o, &tbl);
+    zp.profile.stop(prof, .read_input, t_read);
     const t_feat0 = Io.Clock.Timestamp.now(io, .awake);
+    const t_featp = zp.profile.start(prof);
     const graphs = try featurizeRows(cli, &o, &tbl);
     defer for (graphs) |*g| g.deinit(gpa);
     const t_feat = main.secondsSince(io, t_feat0);
+    zp.profile.stop(prof, .featurize, t_featp);
 
     // The seed: chemprop draws one when none is given (and its runs are
     // then not reproducible); zchemprop draws one too, prints and records it.
@@ -981,7 +991,7 @@ pub fn run(cli: *Cli, args: []const [:0]const u8) !u8 {
             Io.Dir.cwd().createDirPath(io, rep_dir) catch |err| return cli.fail("cannot create '{s}': {t}", .{ rep_dir, err });
             try writeSmilesSplits(cli, rep_dir, &o, &tbl, s);
         }
-        var rep = try train.Replicate.init(.{ .gpa = gpa, .arena = arena, .team = team, .log = cli.stderr, .quiet = o.quiet, .trace = o.trace }, &data, .{ .train = s.train, .val = s.val, .@"test" = s.@"test" }, &settings, r);
+        var rep = try train.Replicate.init(.{ .gpa = gpa, .arena = arena, .team = team, .log = cli.stderr, .quiet = o.quiet, .trace = o.trace, .prof = prof }, &data, .{ .train = s.train, .val = s.val, .@"test" = s.@"test" }, &settings, r);
         if (rep.stepsPerEpoch() == 0) return cli.fail("batch norm drops the last incomplete batch: {d} training molecules give no batch of {d}", .{ s.train.len, o.batch_size });
         for (0..o.ensemble_size) |j| {
             const model_dir = try std.fmt.allocPrint(arena, "{s}/model_{d}", .{ rep_dir, j });
@@ -989,6 +999,8 @@ pub fn run(cli: *Cli, args: []const [:0]const u8) !u8 {
             const t0 = Io.Clock.Timestamp.now(io, .awake);
             const res = try rep.trainModel(j);
             t_train += main.secondsSince(io, t0);
+            const t_write = zp.profile.start(prof);
+            defer zp.profile.stop(prof, .write_output, t_write);
             Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(arena, "{s}/best.pt", .{model_dir}), .data = res.file }) catch |err|
                 return cli.fail("cannot write '{s}/best.pt': {t}", .{ model_dir, err });
             try writeMetricsCsv(cli, model_dir, metrics, &res);
@@ -1006,6 +1018,7 @@ pub fn run(cli: *Cli, args: []const [:0]const u8) !u8 {
         }
     }
     if (o.timing) try cli.stderr.print("zchemprop: {d} molecules, {d} threads: featurization {d:.3} s, training {d:.3} s, total {d:.3} s\n", .{ n, team.count(), t_feat, t_train, main.secondsSince(io, t_start) });
+    if (prof) |p| try p.report(cli.stderr);
     return 0;
 }
 

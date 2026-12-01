@@ -20,6 +20,7 @@ const Allocator = std.mem.Allocator;
 const gemm_mod = @import("gemm.zig");
 const Team = @import("team.zig").Team;
 const rng = @import("rng.zig");
+const profile = @import("profile.zig");
 
 /// chemprop's `--activation` choices that zchemprop trains.
 pub const Activation = union(enum) {
@@ -354,6 +355,8 @@ pub fn Net(comptime T: type) type {
         arch: Arch,
         layout: Layout,
         team: ?*Team,
+        /// `--profile`: time of the matrix products and of the rest.
+        prof: ?*profile.Profile = null,
 
         const Self = @This();
         const Out = gemm_mod.Out(T);
@@ -366,7 +369,25 @@ pub fn Net(comptime T: type) type {
         const elem_grain = 16384;
 
         fn gemm(self: *const Self, cache: *Cache(T), c: Out, a: Op, b: Op, init: gemm_mod.Init, bias: ?[]const T) !void {
+            const t0 = profile.start(self.prof);
+            defer profile.stop(self.prof, .forward_gemm, t0);
             try gemm_mod.gemm(T, self.team, &cache.gemm_ws, c, a, b, init, bias);
+        }
+
+        fn gemmB(self: *const Self, cache: *Cache(T), c: Out, a: Op, b: Op, init: gemm_mod.Init, bias: ?[]const T) !void {
+            const t0 = profile.start(self.prof);
+            defer profile.stop(self.prof, .backward_gemm, t0);
+            try gemm_mod.gemm(T, self.team, &cache.gemm_ws, c, a, b, init, bias);
+        }
+
+        /// Adds the time since `t0`, less the products timed meanwhile
+        /// (`gemm_ns0`: the products' total at `t0`), to `phase`.
+        fn stopOther(self: *const Self, phase: profile.Phase, gemm_phase: profile.Phase, t0: i96, gemm_ns0: u64) void {
+            const p = self.prof orelse return;
+            const all: u64 = @intCast(@max(p.now() - t0, 0));
+            const g = p.ns[@backingInt(gemm_phase)] - gemm_ns0;
+            p.ns[@backingInt(phase)] += all -| g;
+            p.calls[@backingInt(phase)] += 1;
         }
 
         /// Runs `body(ctx, lo, hi)` over consecutive ranges of `grain`, on
@@ -473,6 +494,9 @@ pub fn Net(comptime T: type) type {
         /// The FFN's output (`train_step`: logits, regression values in
         /// scaled units), `n_mols x nOut`, a view into the cache.
         pub fn forward(self: *const Self, p: []const T, bn: ?*BnState(T), g: Graph, cache: *Cache(T), opt: Options) ![]T {
+            const t_start = profile.start(self.prof);
+            const g_start = if (self.prof) |pr| pr.ns[@backingInt(profile.Phase.forward_gemm)] else 0;
+            defer self.stopOther(.forward_other, .forward_gemm, t_start, g_start);
             const a = self.arch;
             const l = self.layout;
             const gpa = cache.gpa;
@@ -738,6 +762,9 @@ pub fn Net(comptime T: type) type {
         /// `d_out = d loss / d output` and the cache of the forward pass
         /// over the same batch in train mode.
         pub fn backward(self: *const Self, p: []const T, grad: []T, g: Graph, cache: *Cache(T), d_out: []const T, opt: Options) !void {
+            const t_start = profile.start(self.prof);
+            const g_start = if (self.prof) |pr| pr.ns[@backingInt(profile.Phase.backward_gemm)] else 0;
+            defer self.stopOther(.backward_other, .backward_gemm, t_start, g_start);
             const a = self.arch;
             const l = self.layout;
             const gpa = cache.gpa;
@@ -760,10 +787,10 @@ pub fn Net(comptime T: type) type {
                 const in = l.ffn_in[k];
                 const out_w = l.ffn_out[k];
                 const input: []const T = if (k > 0) cache.f_in[k].data[0 .. nm * in] else if (a.batch_norm) cache.gn.data[0 .. nm * in] else cache.g.data[0 .. nm * in];
-                try self.gemm(cache, Out.of(grad[l.ffn_w[k]..][0 .. out_w * in], out_w, in), Op.transposeOf(dy, nm, out_w), Op.of(input, nm, in), .zero, null);
+                try self.gemmB(cache, Out.of(grad[l.ffn_w[k]..][0 .. out_w * in], out_w, in), Op.transposeOf(dy, nm, out_w), Op.of(input, nm, in), .zero, null);
                 self.colSum(grad[l.ffn_b[k]..][0..out_w], dy, nm, out_w);
                 const dx = try (if (dy.ptr == cache.d_a.data.ptr) &cache.d_b else &cache.d_a).get(gpa, nm * in);
-                try self.gemm(cache, Out.of(dx, nm, in), Op.of(dy, nm, out_w), Op.of(p[l.ffn_w[k]..][0 .. out_w * in], out_w, in), .zero, null);
+                try self.gemmB(cache, Out.of(dx, nm, in), Op.of(dy, nm, out_w), Op.of(p[l.ffn_w[k]..][0 .. out_w * in], out_w, in), .zero, null);
                 if (k > 0) {
                     // Through dropout and the activation of the previous
                     // layer's output.
@@ -815,12 +842,12 @@ pub fn Net(comptime T: type) type {
             // Readout activation and dropout.
             prelu_grad += try self.actBackward(p, cache, d_ao, cache.a_pre.data[0 .. na * dh], cache.a_out.data[0 .. na * dh], if (drop) cache.drop_a.data[0 .. na * dh] else null);
             const cm = cache.cm.data[0 .. na * (a.d_v + dh)];
-            try self.gemm(cache, Out.of(grad[l.w_o..][0 .. dh * (a.d_v + dh)], dh, a.d_v + dh), Op.transposeOf(d_ao, na, dh), Op.of(cm, na, a.d_v + dh), .zero, null);
+            try self.gemmB(cache, Out.of(grad[l.w_o..][0 .. dh * (a.d_v + dh)], dh, a.d_v + dh), Op.transposeOf(d_ao, na, dh), Op.of(cm, na, a.d_v + dh), .zero, null);
             self.colSum(grad[l.b_o..][0..dh], d_ao, na, dh);
             // d M_v = d A_pre * W_o[:, d_v:]
             const d_mv = try cache.d_mv.get(gpa, na * dh);
             const wo_m: Op = .{ .data = p[l.w_o + a.d_v ..], .rows = dh, .cols = dh, .ld = a.d_v + dh };
-            try self.gemm(cache, Out.of(d_mv, na, dh), Op.of(d_ao, na, dh), wo_m, .zero, null);
+            try self.gemmB(cache, Out.of(d_mv, na, dh), Op.of(d_ao, na, dh), wo_m, .zero, null);
             // d H (final) [e] = d M_v[dst e]
             var dh_cur = try cache.d_e1.get(gpa, ne * dh);
             {
@@ -847,11 +874,11 @@ pub fn Net(comptime T: type) type {
                 prelu_grad += try self.actBackwardInto(p, cache, dh_cur, z, hpost, if (drop) cache.drop_h[t].data[0 .. ne * dh] else null, d_h0);
                 const dz = dh_cur;
                 const msg = cache.msg[t].data[0 .. ne * dh];
-                try self.gemm(cache, Out.of(grad[l.w_h..][0 .. dh * dh], dh, dh), Op.transposeOf(dz, ne, dh), Op.of(msg, ne, dh), .accumulate, null);
+                try self.gemmB(cache, Out.of(grad[l.w_h..][0 .. dh * dh], dh, dh), Op.transposeOf(dz, ne, dh), Op.of(msg, ne, dh), .accumulate, null);
                 if (l.b_h) |o| self.colSumAdd(grad[o..][0..dh], dz, ne, dh);
                 // d M = d Z W_h
                 const dm = if (dh_cur.ptr == cache.d_e1.data.ptr) try cache.d_e2.get(gpa, ne * dh) else try cache.d_e1.get(gpa, ne * dh);
-                try self.gemm(cache, Out.of(dm, ne, dh), Op.of(dz, ne, dh), Op.of(p[l.w_h..][0 .. dh * dh], dh, dh), .zero, null);
+                try self.gemmB(cache, Out.of(dm, ne, dh), Op.of(dz, ne, dh), Op.of(p[l.w_h..][0 .. dh * dh], dh, dh), .zero, null);
                 // d S[a] = sum of d M over the edges out of a; d H_in[e] =
                 // d S[dst e] - d M[rev e] (dz is free now: d H_in goes there).
                 const ds = try cache.d_atoms.get(gpa, na * dh);
@@ -879,7 +906,7 @@ pub fn Net(comptime T: type) type {
             // The first activation (no dropout): H = tau(H_0).
             prelu_grad += try self.actBackwardInto(p, cache, dh_cur, h0, cache.h[0].data[0 .. ne * dh], null, d_h0);
             const x = cache.x.data[0 .. ne * dvde];
-            try self.gemm(cache, Out.of(grad[l.w_i..][0 .. dh * dvde], dh, dvde), Op.transposeOf(d_h0, ne, dh), Op.of(x, ne, dvde), .zero, null);
+            try self.gemmB(cache, Out.of(grad[l.w_i..][0 .. dh * dvde], dh, dvde), Op.transposeOf(d_h0, ne, dh), Op.of(x, ne, dvde), .zero, null);
             if (l.b_i) |o| self.colSum(grad[o..][0..dh], d_h0, ne, dh);
             if (l.prelu) |o| grad[o] = prelu_grad;
         }

@@ -1,0 +1,371 @@
+//! The GPU context shared by training (`gpu_train.zig`) and inference
+//! (`gpu_model.zig`): the device, the compiled kernels, command buffers in
+//! flight, and the encoding of the matrix products.
+//!
+//! Synchronization rules (every GPU user follows them):
+//! - One thread drives the GPU: the thread that created the `Context`
+//!   (the main thread). Worker threads (`Team`, zchem's pool) never touch a
+//!   Metal object; they may fill the CPU side of a shared buffer only while
+//!   no command buffer that reads it is in flight.
+//! - Work is encoded into a command buffer between `begin` and `commit`.
+//!   Commands of one command buffer run in order, each seeing the writes
+//!   of the ones before (serial compute encoder); command buffers run in
+//!   commit order on the one queue. So GPU work never needs a CPU wait;
+//!   the CPU waits only before it reads GPU results or reuses a buffer the
+//!   GPU may still read (`wait`, `waitFor`).
+//! - Every committed command buffer is retained in `inflight` until its
+//!   completion has been waited for and its status checked; a failure is an
+//!   error with Metal's message, never ignored.
+//! - Command buffers do not retain buffers. A buffer that is replaced while
+//!   work may be in flight goes to `retire`, which releases it only after
+//!   the next full `drain`.
+//! - Each `begin`/`commit` pair runs inside its own autorelease pool, so a
+//!   run of any length keeps a bounded number of Objective-C objects.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const metal = @import("metal.zig");
+const profile = @import("profile.zig");
+
+pub const Buffer = metal.Buffer;
+pub const Diag = metal.Diag;
+
+pub const source: [:0]const u8 = @embedFile("shaders/gemm.metal") ++ "\n" ++ @embedFile("shaders/kernels.metal");
+
+/// Every kernel of the shader library.
+pub const Kernel = enum {
+    gemm_nn,
+    gemm_nt,
+    gemm_tn,
+    gemm_tt,
+    gemm_reduce,
+    fill,
+    copy,
+    gather_rows,
+    build_x,
+    concat_rows,
+    act_fwd,
+    act_bwd,
+    undirected_avg,
+    gather_sum,
+    edge_diff,
+    aggregate_fwd,
+    aggregate_bwd,
+    colsum,
+    bn_train,
+    bn_eval,
+    bn_bwd,
+    loss_fwd,
+    sum_partials,
+    adam,
+    attentive_weights,
+    attentive_sum,
+};
+
+pub const Context = struct {
+    gpa: Allocator,
+    dev: metal.Device,
+    diag: Diag = .{},
+    pipelines: [n_kernels]metal.Pipeline = undefined,
+    inflight: std.ArrayList(metal.CommandBuffer) = .empty,
+    retired: std.ArrayList(Buffer) = .empty,
+    /// Split-K partial products.
+    split_ws: ?Buffer = null,
+    cb: ?metal.CommandBuffer = null,
+    enc: ?metal.Encoder = null,
+    pool: ?metal.AutoreleasePool = null,
+    prof: ?*profile.Profile = null,
+    /// GPU seconds of the command buffers waited for (`--profile`).
+    gpu_seconds: f64 = 0,
+    committed: u64 = 0,
+    dispatches: u64 = 0,
+
+    const n_kernels = std.enums.values(Kernel).len;
+
+    /// Opens the GPU and compiles the kernels. On failure `diag` says why.
+    pub fn init(gpa: Allocator, diag: *Diag) metal.Error!*Context {
+        const dev = try metal.Device.open(source, diag);
+        const self = gpa.create(Context) catch {
+            var d = dev;
+            d.deinit();
+            diag.set("out of memory", .{});
+            return error.GpuOutOfMemory;
+        };
+        self.* = .{ .gpa = gpa, .dev = dev };
+        var built: usize = 0;
+        errdefer {
+            for (self.pipelines[0..built]) |p| metal.release(p.obj);
+            self.dev.deinit();
+            gpa.destroy(self);
+        }
+        inline for (comptime std.enums.values(Kernel), 0..) |k, i| {
+            self.pipelines[i] = try self.dev.pipeline(@tagName(k), diag);
+            built += 1;
+        }
+        return self;
+    }
+
+    pub fn deinit(self: *Context) void {
+        self.drain() catch {};
+        for (self.inflight.items) |cb| cb.releaseIt();
+        self.inflight.deinit(self.gpa);
+        for (self.retired.items) |b| b.deinit();
+        self.retired.deinit(self.gpa);
+        if (self.split_ws) |b| b.deinit();
+        for (self.pipelines) |p| metal.release(p.obj);
+        self.dev.deinit();
+        self.gpa.destroy(self);
+    }
+
+    pub fn pipeline(self: *const Context, k: Kernel) metal.Pipeline {
+        return self.pipelines[@backingInt(k)];
+    }
+
+    /// A zeroed shared buffer of `n` elements of `T`.
+    pub fn buffer(self: *Context, comptime T: type, n: usize) metal.Error!Buffer {
+        const bytes = std.math.mul(usize, n, @sizeOf(T)) catch {
+            self.diag.set("a GPU buffer of {d} elements is too large", .{n});
+            return error.GpuOutOfMemory;
+        };
+        return self.dev.buffer(bytes, &self.diag);
+    }
+
+    /// Releases `b` after the next `drain` (work in flight may use it).
+    pub fn retire(self: *Context, b: Buffer) void {
+        self.retired.append(self.gpa, b) catch {
+            // Without room to remember it, wait now and release at once.
+            self.drain() catch {};
+            b.deinit();
+        };
+    }
+
+    // --- command buffers -------------------------------------------------
+
+    pub fn begin(self: *Context) metal.Error!void {
+        std.debug.assert(self.cb == null);
+        const t0 = profile.start(self.prof);
+        defer profile.stop(self.prof, .gpu_encode, t0);
+        self.pool = metal.AutoreleasePool.push();
+        errdefer {
+            self.pool.?.pop();
+            self.pool = null;
+        }
+        const cb = try self.dev.commandBuffer(&self.diag);
+        self.enc = try cb.encoder(&self.diag);
+        self.cb = cb;
+    }
+
+    pub fn encoder(self: *Context) metal.Encoder {
+        return self.enc.?;
+    }
+
+    /// Ends the encoding and commits; the command buffer stays in
+    /// `inflight` (retained) until waited for.
+    pub fn commit(self: *Context) metal.Error!void {
+        const t0 = profile.start(self.prof);
+        defer profile.stop(self.prof, .gpu_encode, t0);
+        const cb = self.cb.?;
+        self.enc.?.end();
+        self.enc = null;
+        self.cb = null;
+        cb.retainIt();
+        self.inflight.append(self.gpa, cb) catch {
+            cb.commit();
+            self.pool.?.pop();
+            self.pool = null;
+            defer cb.releaseIt();
+            try cb.wait(&self.diag);
+            return;
+        };
+        cb.commit();
+        self.committed += 1;
+        self.pool.?.pop();
+        self.pool = null;
+    }
+
+    /// Waits until at most `keep` command buffers are in flight (oldest
+    /// first), checking each one's status.
+    pub fn waitFor(self: *Context, keep: usize) metal.Error!void {
+        const t0 = profile.start(self.prof);
+        defer profile.stop(self.prof, .gpu_wait, t0);
+        while (self.inflight.items.len > keep) {
+            const cb = self.inflight.orderedRemove(0);
+            defer cb.releaseIt();
+            try cb.wait(&self.diag);
+            if (self.prof != null) self.gpu_seconds += cb.gpuSeconds();
+        }
+    }
+
+    /// Waits for every command buffer, then releases retired buffers.
+    pub fn drain(self: *Context) metal.Error!void {
+        try self.waitFor(0);
+        for (self.retired.items) |b| b.deinit();
+        self.retired.clearRetainingCapacity();
+    }
+
+    // --- dispatch helpers -----------------------------------------------
+
+    /// One thread per element of `n` (1D grid).
+    pub fn dispatch1(self: *Context, k: Kernel, n: usize) void {
+        if (n == 0) return;
+        const e = self.enc.?;
+        const p = self.pipeline(k);
+        e.setPipeline(p);
+        e.dispatchThreads(.{ .width = n }, .{ .width = @min(256, p.max_threads) });
+        self.dispatches += 1;
+    }
+
+    /// A 2D grid `w x h` (x fastest), threadgroups of `tw x th`.
+    pub fn dispatch2(self: *Context, k: Kernel, w: usize, h: usize, tw: usize, th: usize) void {
+        if (w == 0 or h == 0) return;
+        const e = self.enc.?;
+        e.setPipeline(self.pipeline(k));
+        e.dispatchThreads(.{ .width = w, .height = h }, .{ .width = tw, .height = th });
+        self.dispatches += 1;
+    }
+
+    /// `groups` threadgroups of `threads` threads.
+    pub fn dispatchGroups(self: *Context, k: Kernel, groups: metal.Size, threads: usize) void {
+        if (groups.width == 0 or groups.height == 0 or groups.depth == 0) return;
+        const e = self.enc.?;
+        e.setPipeline(self.pipeline(k));
+        e.dispatchGroups(groups, .{ .width = threads });
+        self.dispatches += 1;
+    }
+
+    pub fn setBuf(self: *Context, b: Buffer, offset_bytes: usize, index: usize) void {
+        self.enc.?.setBuffer(b, offset_bytes, index);
+    }
+
+    pub fn setVal(self: *Context, v: anytype, index: usize) void {
+        self.enc.?.setBytes(std.mem.asBytes(&v), index);
+    }
+
+    // --- matrix products --------------------------------------------------
+
+    pub const GemmInit = enum(u32) { zero = 0, accumulate = 1, bias = 2 };
+
+    const GemmParams = extern struct {
+        M: u32,
+        N: u32,
+        K: u32,
+        lda: u32,
+        ldb: u32,
+        ldc: u32,
+        init: u32,
+        k_per_split: u32,
+        splits: u32,
+    };
+
+    /// `C = op(A) op(B)` (+ `bias` per column, or + C), every operand a
+    /// view into a GPU buffer (`Mat`). Products whose C has too few tiles to
+    /// fill the GPU are split along k (`splits` partial products, summed in
+    /// split order by `gemm_reduce`).
+    pub fn gemm(self: *Context, c: Mat, a: Mat, b: Mat, start: GemmInit, bias: ?Vec) metal.Error!void {
+        return self.gemmSplit(c, a, b, start, bias, true);
+    }
+
+    /// `gemm`; without `allow_split` every element of C is one chain of
+    /// fused multiply-adds over k in order, starting from the bias, the old
+    /// C or zero (the CPU's arithmetic), whatever the shape: a row's result
+    /// then does not depend on the other rows (inference uses this, so that
+    /// a molecule's prediction does not depend on its batch).
+    pub fn gemmSplit(self: *Context, c: Mat, a: Mat, b: Mat, start: GemmInit, bias: ?Vec, allow_split: bool) metal.Error!void {
+        std.debug.assert(a.cols == b.rows and c.rows == a.rows and c.cols == b.cols and !c.trans);
+        std.debug.assert((start == .bias) == (bias != null));
+        const M = c.rows;
+        const N = c.cols;
+        const K = a.cols;
+        if (M == 0 or N == 0) return;
+        try checkU32(self, &.{ M, N, K, a.ld, b.ld, c.ld });
+        const bm = 64;
+        const bn = 64;
+        const tiles = ((M + bm - 1) / bm) * ((N + bn - 1) / bn);
+        // Split along k when C has few tiles and k is long enough: about
+        // 40 threadgroups in all, at least 128 k per split.
+        var splits: usize = 1;
+        if (allow_split and tiles < 32 and K >= 256) {
+            splits = @min((40 + tiles - 1) / tiles, K / 128);
+            splits = @max(splits, 1);
+        }
+        if (K == 0) splits = 1;
+        const k_per = if (K == 0) 0 else std.mem.alignForward(usize, (K + splits - 1) / splits, 16);
+        if (k_per > 0) splits = (K + k_per - 1) / k_per;
+        const params: GemmParams = .{
+            .M = @intCast(M),
+            .N = @intCast(N),
+            .K = @intCast(K),
+            .lda = @intCast(a.ld),
+            .ldb = @intCast(b.ld),
+            .ldc = @intCast(c.ld),
+            .init = @backingInt(start),
+            .k_per_split = @intCast(@max(k_per, 1)),
+            .splits = @intCast(splits),
+        };
+        var ws: Buffer = c.buf;
+        if (splits > 1) ws = try self.splitWorkspace(splits * M * N);
+        const kernel: Kernel = if (a.trans) (if (b.trans) Kernel.gemm_tt else .gemm_tn) else (if (b.trans) Kernel.gemm_nt else .gemm_nn);
+        const e = self.enc.?;
+        e.setPipeline(self.pipeline(kernel));
+        e.setBuffer(a.buf, a.off * 4, 0);
+        e.setBuffer(b.buf, b.off * 4, 1);
+        e.setBuffer(c.buf, c.off * 4, 2);
+        if (bias) |v| e.setBuffer(v.buf, v.off * 4, 3) else e.setBuffer(c.buf, c.off * 4, 3);
+        e.setBuffer(ws, 0, 4);
+        e.setBytes(std.mem.asBytes(&params), 5);
+        e.dispatchGroups(.{ .width = (N + bn - 1) / bn, .height = (M + bm - 1) / bm, .depth = @max(splits, 1) }, .{ .width = 128 });
+        self.dispatches += 1;
+        if (splits > 1) {
+            e.setPipeline(self.pipeline(.gemm_reduce));
+            e.setBuffer(ws, 0, 0);
+            e.setBuffer(c.buf, c.off * 4, 1);
+            if (bias) |v| e.setBuffer(v.buf, v.off * 4, 2) else e.setBuffer(c.buf, c.off * 4, 2);
+            e.setBytes(std.mem.asBytes(&params), 3);
+            e.dispatchThreads(.{ .width = N, .height = M }, .{ .width = 32, .height = 8 });
+            self.dispatches += 1;
+        }
+    }
+
+    fn splitWorkspace(self: *Context, n: usize) metal.Error!Buffer {
+        if (self.split_ws) |b| if (b.len >= n * 4) return b;
+        const nb = try self.buffer(f32, n + n / 2);
+        if (self.split_ws) |old| self.retire(old);
+        self.split_ws = nb;
+        return nb;
+    }
+};
+
+fn checkU32(ctx: *Context, xs: []const usize) metal.Error!void {
+    for (xs) |x| if (x > std.math.maxInt(u32)) {
+        ctx.diag.set("a matrix dimension of {d} is too large for the GPU kernels", .{x});
+        return error.GpuOutOfMemory;
+    };
+}
+
+/// A row-major matrix view in a GPU buffer (`off` in elements), or its
+/// transpose (`trans`: element (r, c) is at `c * ld + r`).
+pub const Mat = struct {
+    buf: Buffer,
+    off: usize = 0,
+    rows: usize,
+    cols: usize,
+    ld: usize,
+    trans: bool = false,
+
+    pub fn of(buf: Buffer, off: usize, rows: usize, cols: usize) Mat {
+        std.debug.assert((off + rows * cols) * 4 <= buf.len);
+        return .{ .buf = buf, .off = off, .rows = rows, .cols = cols, .ld = cols };
+    }
+
+    /// The transpose of a row-major `rows x cols` matrix.
+    pub fn transposeOf(buf: Buffer, off: usize, rows: usize, cols: usize) Mat {
+        std.debug.assert((off + rows * cols) * 4 <= buf.len);
+        return .{ .buf = buf, .off = off, .rows = cols, .cols = rows, .ld = cols, .trans = true };
+    }
+};
+
+/// A vector in a GPU buffer.
+pub const Vec = struct {
+    buf: Buffer,
+    off: usize = 0,
+};
