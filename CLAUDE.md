@@ -148,7 +148,18 @@ type (`7 + @min(x, 6)` is a `u3` and overflows): cast first.
   predictions; heads and the spectral activation on the CPU
   (`model.applyHead`, `model.spectralActivation`)
 - `src/bench_gpu.zig` — `zig build bench-gpu`
-- `tests/gpu.zig` — the GPU training passes against the CPU's (see above)
+- `tests/gpu.zig` — the GPU against the CPU: one step's gradients against
+  an f64 reference (24 configurations), several training steps with Adam,
+  clipping and batch norm (calibrated by a CPU run started one ulp away),
+  the clipped norm at gradient scales 1e-20 to 1e30 and non-finite, and
+  `gpu_model` inference against `model.zig` (odd widths, atom message
+  passing, attentive, batch norm, molecules without bonds). `train.zig`
+  tests `evaluateGpu` against `evaluate`
+- `src/outfile.zig` — output files: a regular file (or a link's target)
+  replaced through a hidden temporary file in its directory (mode kept,
+  synced, renamed; deleted on failure), devices, FIFOs, `/dev/`, `/proc/`
+  and read-only directories written directly; `scripts/check_outputs.py`
+  checks the cases against a plain write
 - `scripts/compare_gpu.py` — `inference` (every model, CPU against GPU,
   plus batch-size independence and repeatability), `determinism` (two GPU
   trainings, same bytes), `chemprop` (GPU-trained `best.pt` in chemprop,
@@ -193,6 +204,14 @@ type (`7 + @min(x, 6)` is a `u3` and overflows): cast first.
   is one autorelease pool; objects from `new...`/`alloc` are released
   exactly once. Long work is split into command buffers of about 35 ms
   (`split_flops`).
+- Every output file goes through `main.OutputFile` / `outfile.OutFile`:
+  `create`, `errdefer out.abort()`, `finish`. Do not write outputs with a
+  plain `createFile`, and keep `scripts/check_outputs.py` passing.
+- GPU counts: every array a kernel indexes has fewer than 2^32 elements
+  (`gpu.checkIndexable`, called before allocating in `Trainer.init` and per
+  batch in `gpu_model`); a new array or kernel argument needs its entry
+  there. Each kernel's threadgroup size is in `gpu.threadsOf`, checked
+  against the pipeline when the pipelines are built.
 - GPU kernels: every index into a buffer is checked against a size the
   kernel is given; every reduction runs over fixed chunks combined in a
   fixed order (no atomics), so a GPU run gives the same bytes every time;
@@ -267,6 +286,7 @@ zig build -Dtarget=aarch64-linux-musl -p work/cross-arm  # -p keeps zig-out
 ```bash
 zig build -Doptimize=ReleaseFast
 uv run scripts/compare_exact.py BASELINE   # CPU track: every file byte for byte ("all identical")
+uv run scripts/check_outputs.py            # output files: devices, FIFOs, links, modes, failures
 uv run scripts/compare_gpu.py inference ../zchem/work/chembl_20k.smi --limit 5000
 uv run scripts/compare_gpu.py determinism
 uv run scripts/compare_gpu.py chemprop

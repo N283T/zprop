@@ -364,10 +364,16 @@ machine); they may change with the GPU model or a macOS update; long runs
 diverge from the CPU run of the same seed as described.
 
 Memory: training allocates every GPU buffer once, for the largest batch the
-data can form; a batch the GPU cannot hold is refused at the start ("use a
-smaller batch size"). Model files are written under `NAME.partial` and
-renamed when complete (on the CPU too), so an interrupted run leaves no
-truncated `best.pt`.
+data can form; a batch the GPU cannot hold (memory, or arrays beyond the
+kernels' 32-bit indices) is refused at the start, by name ("use a smaller
+--batch-size").
+
+Gradient clipping on the GPU computes the norm without float32 overflow
+(the squares of the gradient scaled by a power of two, which changes no bit
+of an ordinary norm). A non-finite gradient is handled as on the CPU: a NaN
+norm leaves the gradient unclipped, an infinite one scales it by zero (an
+infinite element becomes NaN); either way the weights become NaN and the
+run stops at the end of the epoch on its non-finite loss.
 
 Held-out quality, GPU against CPU (`scripts/compare_gpu.py learning`:
 5,000 ChEMBL molecules, RDKit's Crippen logP as the target, 20 epochs,
@@ -553,6 +559,7 @@ uv run scripts/compare_gpu.py chemprop
 uv run scripts/compare_gpu.py learning --seeds 5 --epochs 20
 uv run scripts/bench_gpu.py
 uv run scripts/compare_exact.py BASELINE_BINARY   # the CPU track, byte for byte
+uv run scripts/check_outputs.py                     # output files: devices, FIFOs, links, modes
 ```
 
 `compare_training.py` derives its tolerances from chemprop itself: for
@@ -567,6 +574,21 @@ learning rates, batch orders and two tiny chemprop training runs from
 loss (in f64), the matrix product bit for bit against the naive chain, and
 that a written model predicts in `predict` exactly what training's
 evaluation computed.
+
+## Output files
+
+Output files (predictions, fingerprints, `featurize -o`, and everything
+`train` writes) never appear truncated under their final name: a new file,
+or an existing regular file (also through a symbolic link, which stays a
+link), is written to a hidden temporary file in the same directory
+(`.NAME.RANDOM.partial`, with the existing file's permissions), synced and
+renamed over it when complete, and deleted after any failure. Everything
+else is written directly, as a plain create and write: an existing device,
+FIFO or socket, any path under `/dev/` or `/proc/` (`-o /dev/stdout`,
+`/dev/null`, `/dev/fd/N`), and any file whose directory does not allow the
+temporary file (a writable file in a read-only directory). Only a run
+killed by a signal can leave a temporary file behind.
+`scripts/check_outputs.py` checks every case.
 
 ## Credits
 
