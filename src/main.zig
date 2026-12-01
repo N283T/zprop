@@ -51,6 +51,12 @@ const usage =
     \\  --skip-invalid                 leave the outputs of unreadable SMILES
     \\                                 empty instead of failing
     \\  --timing                       report featurization and network time
+    \\  --profile                      time per phase
+    \\  --accelerator cpu|auto|mps|gpu|metal
+    \\                                 cpu and auto (default): the CPU; mps, gpu and
+    \\                                 metal: the Apple GPU through Metal (results
+    \\                                 agree with the CPU's to float32 rounding)
+    \\  --devices auto|1               one device (others are refused)
     \\
     \\predict:
     \\  --raw-outputs                  write every output of the head (variance,
@@ -80,7 +86,41 @@ const Options = struct {
     timing: bool = false,
     raw_outputs: bool = false,
     ffn_block_index: i64 = -1,
+    accelerator: Accelerator = .cpu,
+    profile: bool = false,
 };
+
+/// Where the network runs.
+pub const Accelerator = enum { cpu, gpu };
+
+/// chemprop's (Lightning's) `--accelerator` values: `cpu` and `auto` run
+/// on the CPU; `mps`, `gpu` and `metal` on the Apple GPU. Anything else
+/// (`cuda`, `tpu`, ...) is refused, never ignored.
+pub fn parseAccelerator(cli: *Cli, v: []const u8) !Accelerator {
+    var lower: [16]u8 = undefined;
+    if (v.len > lower.len) return cli.fail("--accelerator {s} is not supported (cpu, auto, mps, gpu, metal)", .{v});
+    const l = std.ascii.lowerString(&lower, v);
+    if (std.mem.eql(u8, l, "cpu") or std.mem.eql(u8, l, "auto")) return .cpu;
+    if (std.mem.eql(u8, l, "mps") or std.mem.eql(u8, l, "gpu") or std.mem.eql(u8, l, "metal")) return .gpu;
+    return cli.fail("--accelerator {s} is not supported: zchemprop runs on the CPU (cpu, auto) or on an Apple GPU through Metal (mps, gpu, metal)", .{v});
+}
+
+/// `--devices`: zchemprop uses one device (Lightning's `auto`, `1`, `-1`).
+pub fn checkDevices(cli: *Cli, v: []const u8) !void {
+    for ([_][]const u8{ "auto", "1", "-1" }) |ok| if (std.mem.eql(u8, v, ok)) return;
+    return cli.fail("--devices {s} is not supported: zchemprop uses one device (auto, 1)", .{v});
+}
+
+/// Opens the GPU for `--accelerator mps`, or fails with the reason (no
+/// fallback to the CPU).
+pub fn openGpu(cli: *Cli, what: []const u8) !*zp.gpu.Context {
+    var diag: zp.gpu.Diag = .{};
+    const ctx = zp.gpu.Context.init(cli.init.gpa, &diag) catch |err| {
+        return cli.fail("--accelerator mps: cannot use the GPU: {s} ({t})", .{ diag.message(), err });
+    };
+    cli.stderr.print("zchemprop: GPU {s} (Metal): {s}\n", .{ ctx.dev.name(), what }) catch {};
+    return ctx;
+}
 
 /// chemprop options that change results and that zchemprop does not
 /// implement.
@@ -95,7 +135,7 @@ const unsupported_options = [_][]const u8{
 
 /// chemprop options about devices and data loading: accepted with their
 /// value and ignored.
-const ignored_options = [_][]const u8{ "--accelerator", "--devices", "--num-workers", "-n" };
+const ignored_options = [_][]const u8{ "--num-workers", "-n" };
 
 pub const Cli = struct {
     init: std.process.Init,
@@ -196,6 +236,12 @@ fn parseArgs(cli: *Cli, args: []const [:0]const u8, o: *Options) !bool {
             o.skip_invalid = true;
         } else if (isOneOf(a, &.{"--timing"})) {
             o.timing = true;
+        } else if (isOneOf(a, &.{"--profile"})) {
+            o.profile = true;
+        } else if (isOneOf(a, &.{"--accelerator"})) {
+            o.accelerator = try parseAccelerator(cli, try optionValue(cli, args, &i, a));
+        } else if (isOneOf(a, &.{"--devices"})) {
+            try checkDevices(cli, try optionValue(cli, args, &i, a));
         } else if (isOneOf(a, &.{"--raw-outputs"}) and o.command == .predict) {
             o.raw_outputs = true;
         } else if (isOneOf(a, &.{"--ffn-block-index"}) and o.command == .fingerprint) {
@@ -215,6 +261,7 @@ fn parseArgs(cli: *Cli, args: []const [:0]const u8, o: *Options) !bool {
     if (o.input == null) return cli.fail("missing -i/--test-path", .{});
     if (o.command != .featurize and o.model_paths.items.len == 0) return cli.fail("missing --model-paths", .{});
     if (o.command == .featurize and o.model_paths.items.len > 0) return cli.fail("featurize takes no model", .{});
+    if (o.command == .featurize and o.accelerator == .gpu) return cli.fail("featurize runs on the CPU only (--accelerator {s} is not supported there)", .{"mps"});
     return false;
 }
 
@@ -436,6 +483,34 @@ fn runModels(cli: *Cli, o: *Options) !u8 {
         out.deinit(gpa);
     };
 
+    var prof_state = zp.profile.Profile.init(io);
+    const prof: ?*zp.profile.Profile = if (o.profile) &prof_state else null;
+    // GPU: the network of every model (weights uploaded once); featurization,
+    // batching and the heads on the CPU.
+    var gctx: ?*zp.gpu.Context = null;
+    defer if (gctx) |c| c.deinit();
+    var gmodels: []zp.gpu_model.Model = &.{};
+    var runner: ?zp.gpu_model.Runner = null;
+    defer {
+        if (runner) |*r| r.deinit();
+        for (gmodels) |*g| g.deinit();
+    }
+    if (o.accelerator == .gpu) {
+        const c = try openGpu(cli, "message passing, aggregation and the FFN on the GPU; featurization, batching and the predictor heads on the CPU");
+        gctx = c;
+        c.prof = prof;
+        const gm = try arena.alloc(zp.gpu_model.Model, models.len);
+        var made: usize = 0;
+        errdefer for (gm[0..made]) |*g| g.deinit();
+        for (models, gm) |*m, *g| {
+            g.* = zp.gpu_model.Model.init(c, gpa, m) catch |err| return cli.fail("--accelerator mps: {s} ({t})", .{ c.diag.message(), err });
+            made += 1;
+        }
+        gmodels = gm;
+        runner = .init(c, gpa, m0.d_v, m0.d_e);
+        runner.?.prof = prof;
+    }
+
     var t_feat: f64 = 0;
     var t_net: f64 = 0;
     var n_skipped: usize = 0;
@@ -444,9 +519,11 @@ fn runModels(cli: *Cli, o: *Options) !u8 {
     while (start < n) : (start += chunk) {
         const end = @min(n, start + chunk);
         const t0 = Io.Clock.Timestamp.now(io, .awake);
+        const tp = zp.profile.start(prof);
         const f = try featurizeAll(gpa, &pool, smiles[start..end], m0.atom_mode, o.mol, arena);
         defer freeGraphs(gpa, f);
         t_feat += secondsSince(io, t0);
+        zp.profile.stop(prof, .featurize, tp);
         for (f.errors, start..) |e, i| {
             const msg = e orelse continue;
             if (!o.skip_invalid)
@@ -455,8 +532,16 @@ fn runModels(cli: *Cli, o: *Options) !u8 {
             n_skipped += 1;
         }
         const t1 = Io.Clock.Timestamp.now(io, .awake);
-        for (models, values, widths) |*m, v, wd| {
-            try runModel(gpa, &pool, m, f, wss, o.batch_size, wd, if (o.command == .fingerprint) o.ffn_block_index else null, v[start * wd .. end * wd]);
+        for (models, values, widths, 0..) |*m, v, wd, mi| {
+            const idx: ?i64 = if (o.command == .fingerprint) o.ffn_block_index else null;
+            if (runner) |*r| {
+                r.run(&gmodels[mi], f.graphs, o.batch_size, idx, wd, v[start * wd .. end * wd]) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => return cli.fail("--accelerator mps: {s} ({t})", .{ gctx.?.diag.message(), err }),
+                };
+            } else {
+                try runModel(gpa, &pool, m, f, wss, o.batch_size, wd, idx, v[start * wd .. end * wd]);
+            }
         }
         t_net += secondsSince(io, t1);
         pool.reset();
@@ -470,6 +555,14 @@ fn runModels(cli: *Cli, o: *Options) !u8 {
         .featurize, .train => unreachable,
     }
     if (o.timing) try cli.stderr.print("zchemprop: writing {d:.3} s\n", .{secondsSince(io, t2)});
+    if (prof) |p| {
+        p.add(.write_output, t2.raw.nanoseconds);
+        try p.report(cli.stderr);
+        if (gctx) |c| try cli.stderr.print("zchemprop: GPU: {d} command buffers, {d} dispatches\n", .{ c.committed, c.dispatches });
+    }
+    if (gctx) |c| {
+        try c.reportKernelTimes(cli.stderr);
+    }
     return 0;
 }
 

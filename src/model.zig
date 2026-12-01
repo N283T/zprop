@@ -853,14 +853,17 @@ fn runFfn(model: *const Model, gpa: Allocator, ws: *Workspace, z: Matrix, stop: 
         try l.forward(try ws.products(gpa), out, cur);
         cur = out;
     }
-    if (stop > model.ffn.len) {
-        // The spectral activation module.
-        for (cur.data) |*v| v.* = switch (model.spectral_activation) {
-            .softplus => tensor.softplus(v.*),
-            .exp => @exp(v.*),
-        };
-    }
+    if (stop > model.ffn.len) spectralActivation(model, cur.data);
     return cur;
+}
+
+/// The spectral activation module (the last module of a spectral model's
+/// `ffn`), in place.
+pub fn spectralActivation(model: *const Model, data: []f32) void {
+    for (data) |*v| v.* = switch (model.spectral_activation) {
+        .softplus => tensor.softplus(v.*),
+        .exp => @exp(v.*),
+    };
 }
 
 /// `MPNN.encoding(bmg, i=index)`: the representation after `ffn[:index]`,
@@ -880,6 +883,13 @@ pub fn predict(model: *const Model, gpa: Allocator, ws: *Workspace, g: *BatchGra
     // activation, and then applies that activation again before
     // normalizing: chemprop's behaviour, kept.
     const y = try runFfn(model, gpa, ws, z, model.ffnModules());
+    applyHead(model, y, out);
+}
+
+/// The predictor head's transform of the FFN's output `y` (n x the last
+/// layer's width; for a spectral model after its `ffn`'s activation) into
+/// `out` (`n * outputSize`).
+pub fn applyHead(model: *const Model, y: Matrix, out: []f32) void {
     const T = model.n_tasks;
     const k = model.predictor.valuesPerTask(model.n_classes);
     std.debug.assert(out.len == y.rows * T * k);

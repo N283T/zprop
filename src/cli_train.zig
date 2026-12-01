@@ -73,7 +73,13 @@ pub const usage =
     \\Other:
     \\  -t, --threads N                worker threads (default and most: one per
     \\                                 logical CPU); the results do not depend on it
-    \\  --remove-checkpoints, --no-cache, --accelerator X, --devices X,
+    \\  --accelerator cpu|auto|mps|gpu|metal
+    \\                                 cpu and auto (default): the CPU, the same bytes
+    \\                                 for any -t; mps, gpu and metal: the Apple GPU
+    \\                                 through Metal (float32 results that differ
+    \\                                 from the CPU's in rounding)
+    \\  --devices auto|1               one device (others are refused)
+    \\  --remove-checkpoints, --no-cache,
     \\  -n, --num-workers N            accepted, no effect
     \\  -q                             no per-epoch log
     \\  --timing                       featurization and training time
@@ -163,6 +169,7 @@ const Options = struct {
     save_smiles_splits: bool = false,
     perturb_init: ?u64 = null,
     loss_function: ?[]const u8 = null,
+    accelerator: main.Accelerator = .cpu,
 };
 
 fn eqlAny(a: []const u8, names: []const []const u8) bool {
@@ -379,7 +386,11 @@ fn parseArgs(cli: *Cli, args: []const [:0]const u8, o: *Options) !bool {
         } else if (eqlAny(a, &.{ "--remove-checkpoints", "--no-cache" })) {
             // No effect: zchemprop writes no checkpoints and always keeps
             // the featurized molecules.
-        } else if (eqlAny(a, &.{ "--accelerator", "--devices", "-n", "--num-workers" })) {
+        } else if (eqlAny(a, &.{"--accelerator"})) {
+            o.accelerator = try main.parseAccelerator(cli, try value(cli, args, &i, a));
+        } else if (eqlAny(a, &.{"--devices"})) {
+            try main.checkDevices(cli, try value(cli, args, &i, a));
+        } else if (eqlAny(a, &.{ "-n", "--num-workers" })) {
             _ = try value(cli, args, &i, a);
         } else if (eqlAny(a, &refused)) {
             return cli.fail("{s} is not supported by zchemprop train", .{a});
@@ -982,6 +993,12 @@ pub fn run(cli: *Cli, args: []const [:0]const u8) !u8 {
 
     const team = try zp.team.Team.init(gpa, io, o.threads);
     defer team.deinit();
+    var gctx: ?*zp.gpu.Context = null;
+    defer if (gctx) |c| c.deinit();
+    if (o.accelerator == .gpu) {
+        gctx = try main.openGpu(cli, "training steps, validation and test predictions on the GPU; reading, featurization, splits, batching, metrics and writing on the CPU");
+        gctx.?.prof = prof;
+    }
     var t_train: f64 = 0;
     for (sets, 0..) |s, r| {
         try checkSets(cli, &o, &data, s, r);
@@ -991,13 +1008,16 @@ pub fn run(cli: *Cli, args: []const [:0]const u8) !u8 {
             Io.Dir.cwd().createDirPath(io, rep_dir) catch |err| return cli.fail("cannot create '{s}': {t}", .{ rep_dir, err });
             try writeSmilesSplits(cli, rep_dir, &o, &tbl, s);
         }
-        var rep = try train.Replicate.init(.{ .gpa = gpa, .arena = arena, .team = team, .log = cli.stderr, .quiet = o.quiet, .trace = o.trace, .prof = prof }, &data, .{ .train = s.train, .val = s.val, .@"test" = s.@"test" }, &settings, r);
+        var rep = try train.Replicate.init(.{ .gpa = gpa, .arena = arena, .team = team, .log = cli.stderr, .quiet = o.quiet, .trace = o.trace, .prof = prof, .gpu = gctx }, &data, .{ .train = s.train, .val = s.val, .@"test" = s.@"test" }, &settings, r);
         if (rep.stepsPerEpoch() == 0) return cli.fail("batch norm drops the last incomplete batch: {d} training molecules give no batch of {d}", .{ s.train.len, o.batch_size });
         for (0..o.ensemble_size) |j| {
             const model_dir = try std.fmt.allocPrint(arena, "{s}/model_{d}", .{ rep_dir, j });
             Io.Dir.cwd().createDirPath(io, model_dir) catch |err| return cli.fail("cannot create '{s}': {t}", .{ model_dir, err });
             const t0 = Io.Clock.Timestamp.now(io, .awake);
-            const res = try rep.trainModel(j);
+            const res = rep.trainModel(j) catch |err| {
+                if (gctx) |c| if (c.diag.len > 0) return cli.fail("--accelerator mps: {s} ({t})", .{ c.diag.message(), err });
+                return err;
+            };
             t_train += main.secondsSince(io, t0);
             const t_write = zp.profile.start(prof);
             defer zp.profile.stop(prof, .write_output, t_write);
@@ -1019,6 +1039,7 @@ pub fn run(cli: *Cli, args: []const [:0]const u8) !u8 {
     }
     if (o.timing) try cli.stderr.print("zchemprop: {d} molecules, {d} threads: featurization {d:.3} s, training {d:.3} s, total {d:.3} s\n", .{ n, team.count(), t_feat, t_train, main.secondsSince(io, t_start) });
     if (prof) |p| try p.report(cli.stderr);
+    if (gctx) |c| try c.reportKernelTimes(cli.stderr);
     return 0;
 }
 

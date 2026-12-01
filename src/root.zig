@@ -26,6 +26,8 @@ pub const writer = @import("writer.zig");
 pub const profile = @import("profile.zig");
 pub const metal = @import("metal.zig");
 pub const gpu = @import("gpu.zig");
+pub const gpu_train = @import("gpu_train.zig");
+pub const gpu_model = @import("gpu_model.zig");
 
 test {
     _ = featurize;
@@ -47,4 +49,6 @@ test {
     _ = profile;
     _ = metal;
     _ = gpu;
+    _ = gpu_train;
+    _ = gpu_model;
 }

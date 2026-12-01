@@ -1,0 +1,451 @@
+//! The GPU training passes against the CPU's (`zig build test`; skipped
+//! without a Metal device).
+//!
+//! For each configuration (every activation, aggregation and task, message
+//! bias, undirected, batch norm, dropout, row and task weights, missing
+//! targets, multitask, multiclass, deep and wide models, degenerate
+//! batches) the same parameters and batch go through three passes:
+//!
+//! - the CPU network in f64 (`net.Net(f64)`, the reference: its rounding
+//!   is about 1e-16, nothing next to f32's),
+//! - the CPU network in f32 (the exact track),
+//! - the GPU (`gpu_train.Trainer`, f32),
+//!
+//! and every parameter tensor's gradient, the loss, the outputs and the
+//! batch-norm running statistics are compared with the reference. The
+//! measure is the relative error of a tensor, `||g - g64|| / ||g64||`
+//! (and the largest element error relative to the tensor's largest
+//! element). The GPU passes if its error is at most `factor` times the CPU
+//! f32 error plus a floor: both compute in f32 and differ only in the
+//! order of sums and in exp/tanh/log, so the GPU's error must be of the
+//! same size as the CPU's own; a wrong gradient is wrong by O(1). The
+//! floor (`floor_rel`) covers tensors whose CPU f32 error happens to be
+//! tiny: a sum of n f32 terms in another order differs by up to about
+//! sqrt(n) * 2^-24 relative to the terms' scale, ~1e-5 for n = 1e4 when
+//! the terms cancel.
+//!
+//! `ZCHEMPROP_GPU_REPORT=1` prints every tensor's errors.
+
+const std = @import("std");
+const zp = @import("zchemprop");
+const net = zp.net;
+const gpu = zp.gpu;
+const gpu_train = zp.gpu_train;
+const loss_mod = zp.loss;
+const rng = zp.rng;
+const Allocator = std.mem.Allocator;
+
+const factor = 8.0;
+const floor_rel = 2e-5;
+
+/// A random batch: molecules of the given sizes (chains with ring closures
+/// when long enough; size 1 has no bond), V2-like feature widths.
+const Batch = struct {
+    V: []f32,
+    E: []f32,
+    src: []u32,
+    dst: []u32,
+    rev: []u32,
+    batch: []u32,
+    y: []f32,
+    w: []f32,
+    index: net.GraphIndex = .{},
+    n_mols: usize,
+
+    fn init(gpa: Allocator, r: std.Random, sizes: []const usize, a: net.Arch, missing: f32, weighted: bool) !Batch {
+        var V: std.ArrayList(f32) = .empty;
+        var E: std.ArrayList(f32) = .empty;
+        var src: std.ArrayList(u32) = .empty;
+        var dst: std.ArrayList(u32) = .empty;
+        var rev: std.ArrayList(u32) = .empty;
+        var batch: std.ArrayList(u32) = .empty;
+        var base: u32 = 0;
+        for (sizes, 0..) |n, m| {
+            for (0..n * a.d_v) |_| try V.append(gpa, if (r.float(f32) < 0.15) 1 else if (r.float(f32) < 0.05) r.float(f32) else 0);
+            for (0..n) |_| try batch.append(gpa, @intCast(m));
+            var bonds: std.ArrayList([2]u32) = .empty;
+            defer bonds.deinit(gpa);
+            for (1..n) |i| try bonds.append(gpa, .{ @intCast(i - 1), @intCast(i) });
+            if (n >= 5) try bonds.append(gpa, .{ 0, @intCast(n - 1) });
+            if (n >= 8) try bonds.append(gpa, .{ 2, @intCast(n - 3) });
+            for (bonds.items) |b| {
+                const e0: u32 = @intCast(src.items.len);
+                try src.appendSlice(gpa, &.{ base + b[0], base + b[1] });
+                try dst.appendSlice(gpa, &.{ base + b[1], base + b[0] });
+                try rev.appendSlice(gpa, &.{ e0 + 1, e0 });
+                for (0..2 * a.d_e) |_| try E.append(gpa, if (r.float(f32) < 0.3) 1 else 0);
+            }
+            base += @intCast(n);
+        }
+        const nm = sizes.len;
+        const y = try gpa.alloc(f32, nm * a.n_tasks);
+        for (y) |*v| {
+            v.* = switch (a.task) {
+                .regression => @floatCast(r.floatNorm(f64)),
+                .classification => if (r.boolean()) 1 else 0,
+                .multiclass => @floatFromInt(r.uintLessThan(u32, @intCast(a.n_classes))),
+            };
+            if (r.float(f32) < missing) v.* = std.math.nan(f32);
+        }
+        const w = try gpa.alloc(f32, nm);
+        for (w) |*v| v.* = if (weighted) 0.25 + 2 * r.float(f32) else 1;
+        var b: Batch = .{
+            .V = try V.toOwnedSlice(gpa),
+            .E = try E.toOwnedSlice(gpa),
+            .src = try src.toOwnedSlice(gpa),
+            .dst = try dst.toOwnedSlice(gpa),
+            .rev = try rev.toOwnedSlice(gpa),
+            .batch = try batch.toOwnedSlice(gpa),
+            .y = y,
+            .w = w,
+            .n_mols = nm,
+        };
+        try b.index.build(gpa, nm, b.batch, b.src, b.dst);
+        return b;
+    }
+
+    fn deinit(self: *Batch, gpa: Allocator) void {
+        inline for (.{ "V", "E", "src", "dst", "rev", "batch", "y", "w" }) |f| gpa.free(@field(self, f));
+        self.index.deinit(gpa);
+    }
+
+    fn graph(self: *const Batch) net.Graph {
+        return self.index.graph(self.n_mols, self.V, self.E, self.src, self.dst, self.rev);
+    }
+};
+
+const Case = struct {
+    name: []const u8,
+    arch: net.Arch,
+    sizes: []const usize,
+    missing: f32 = 0,
+    weighted: bool = false,
+    task_weights: bool = false,
+};
+
+const Stats = struct {
+    worst_ratio: f64 = 0,
+    worst_gpu: f64 = 0,
+    count: usize = 0,
+    gpu_errs: std.ArrayList(f64) = .empty,
+    cpu_errs: std.ArrayList(f64) = .empty,
+};
+
+fn relErr(comptime T: type, x: []const T, ref: []const f64) struct { norm: f64, max: f64 } {
+    var d: f64 = 0;
+    var n: f64 = 0;
+    var md: f64 = 0;
+    var mr: f64 = 0;
+    for (x, ref) |a, b| {
+        const e = @as(f64, a) - b;
+        d += e * e;
+        n += b * b;
+        md = @max(md, @abs(e));
+        mr = @max(mr, @abs(b));
+    }
+    if (n == 0) return .{ .norm = @sqrt(d), .max = md };
+    return .{ .norm = @sqrt(d / n), .max = md / mr };
+}
+
+fn runCase(gpa: Allocator, ctx: *gpu.Context, c: Case, seed: u64, stats: *Stats, report: bool) !void {
+    const a = c.arch;
+    var prng: std.Random.DefaultPrng = .init(seed);
+    const r = prng.random();
+    var b = try Batch.init(gpa, r, c.sizes, a, c.missing, c.weighted);
+    defer b.deinit(gpa);
+    const g = b.graph();
+    var layout = try net.Layout.init(gpa, a);
+    defer layout.deinit(gpa);
+    const p32 = try gpa.alloc(f32, layout.total);
+    defer gpa.free(p32);
+    net.initParams(a, layout, p32, seed);
+    if (layout.prelu) |o| p32[o] = 0.3;
+    if (layout.bn_w) |o| for (p32[o..][0..a.d_h]) |*x| {
+        x.* = 0.5 + r.float(f32);
+    };
+    if (layout.bn_b) |o| for (p32[o..][0..a.d_h]) |*x| {
+        x.* = r.float(f32) - 0.5;
+    };
+    const p64 = try gpa.alloc(f64, layout.total);
+    defer gpa.free(p64);
+    for (p64, p32) |*d, s| d.* = s;
+    const tw = try gpa.alloc(f32, a.n_tasks);
+    defer gpa.free(tw);
+    for (tw) |*x| x.* = if (c.task_weights) 0.5 + r.float(f32) else 1;
+    const dropout: ?rng.Dropout = if (a.dropout > 0) rng.Dropout.init(seed).at(5, 0) else null;
+    const kind = loss_mod.Kind.forTask(a.task);
+    const n_out = b.n_mols * a.nOut();
+
+    // f64 reference and f32 CPU.
+    const g64 = try gpa.alloc(f64, layout.total);
+    defer gpa.free(g64);
+    var out64: []f64 = undefined;
+    const bn64_mean = try gpa.alloc(f64, a.d_h);
+    defer gpa.free(bn64_mean);
+    const bn64_var = try gpa.alloc(f64, a.d_h);
+    defer gpa.free(bn64_var);
+    @memset(bn64_mean, 0);
+    @memset(bn64_var, 1);
+    var loss64: f64 = 0;
+    {
+        var cache = try net.Cache(f64).init(gpa, a, 1);
+        defer cache.deinit();
+        const n64: net.Net(f64) = .{ .arch = a, .layout = layout, .team = null };
+        var bn: net.BnState(f64) = .{ .mean = bn64_mean, .variance = bn64_var };
+        const o = try n64.forward(p64, &bn, g, &cache, .{ .mode = .train, .dropout = dropout });
+        out64 = try gpa.dupe(f64, o);
+        const d = try gpa.alloc(f64, n_out);
+        defer gpa.free(d);
+        loss64 = loss_mod.compute(f64, kind, o, b.y, b.w, tw, a.n_classes, d).value();
+        try n64.backward(p64, g64, g, &cache, d, .{ .mode = .train, .dropout = dropout });
+    }
+    defer gpa.free(out64);
+    const g32 = try gpa.alloc(f32, layout.total);
+    defer gpa.free(g32);
+    const out32 = try gpa.alloc(f32, n_out);
+    defer gpa.free(out32);
+    const bn32_mean = try gpa.alloc(f32, a.d_h);
+    defer gpa.free(bn32_mean);
+    const bn32_var = try gpa.alloc(f32, a.d_h);
+    defer gpa.free(bn32_var);
+    @memset(bn32_mean, 0);
+    @memset(bn32_var, 1);
+    var count: usize = 0;
+    var loss32: f64 = 0;
+    {
+        var cache = try net.Cache(f32).init(gpa, a, 1);
+        defer cache.deinit();
+        const n32: net.Net(f32) = .{ .arch = a, .layout = layout, .team = null };
+        var bn: net.BnState(f32) = .{ .mean = bn32_mean, .variance = bn32_var };
+        const o = try n32.forward(p32, &bn, g, &cache, .{ .mode = .train, .dropout = dropout });
+        @memcpy(out32, o);
+        const d = try gpa.alloc(f32, n_out);
+        defer gpa.free(d);
+        const ls = loss_mod.compute(f32, kind, o, b.y, b.w, tw, a.n_classes, d);
+        count = ls.count;
+        loss32 = ls.value();
+        try n32.backward(p32, g32, g, &cache, d, .{ .mode = .train, .dropout = dropout });
+    }
+
+    // GPU.
+    const gg = try gpa.alloc(f32, layout.total);
+    defer gpa.free(gg);
+    const out_g = try gpa.alloc(f32, n_out);
+    defer gpa.free(out_g);
+    const bng_mean = try gpa.alloc(f32, a.d_h);
+    defer gpa.free(bng_mean);
+    const bng_var = try gpa.alloc(f32, a.d_h);
+    defer gpa.free(bng_var);
+    var loss_g: f64 = 0;
+    {
+        var atoms: [256]usize = undefined;
+        var edges: [256]usize = undefined;
+        for (c.sizes, 0..) |n, i| atoms[i] = n;
+        @memset(edges[0..c.sizes.len], 0);
+        for (b.src) |s| edges[b.batch[s]] += 1;
+        const bounds = try gpu_train.Bounds.of(gpa, atoms[0..c.sizes.len], edges[0..c.sizes.len], c.sizes.len);
+        var tr = try gpu_train.Trainer.init(ctx, gpa, a, layout, bounds, 1, tw);
+        defer tr.deinit();
+        const ones = try gpa.alloc(f32, a.d_h);
+        defer gpa.free(ones);
+        const zeros = try gpa.alloc(f32, a.d_h);
+        defer gpa.free(zeros);
+        @memset(ones, 1);
+        @memset(zeros, 0);
+        try tr.setParams(p32, zeros, ones);
+        try tr.upload(0, g, b.y, b.w);
+        try ctx.begin();
+        try tr.forward(0, .train, dropout);
+        tr.loss(0, count, 0);
+        try tr.backward(0);
+        try ctx.commit();
+        try tr.readGrad(gg);
+        @memcpy(out_g, tr.out.slice(f32)[0..n_out]);
+        const pp = try gpa.alloc(f32, layout.total);
+        defer gpa.free(pp);
+        try tr.readParams(pp, bng_mean, bng_var);
+        const slots = try tr.lossSlots(1);
+        loss_g = if (count > 0) @as(f64, slots[0]) / @as(f64, @floatFromInt(count)) else std.math.nan(f64);
+    }
+
+    // Compare.
+    const Tensor = struct { name: []const u8, off: usize, len: usize };
+    var tensors: std.ArrayList(Tensor) = .empty;
+    defer tensors.deinit(gpa);
+    const l = layout;
+    try tensors.append(gpa, .{ .name = "W_i", .off = l.w_i, .len = a.d_h * (a.d_v + a.d_e) });
+    if (l.b_i) |o| try tensors.append(gpa, .{ .name = "b_i", .off = o, .len = a.d_h });
+    if (a.depth > 1) try tensors.append(gpa, .{ .name = "W_h", .off = l.w_h, .len = a.d_h * a.d_h });
+    if (l.b_h) |o| if (a.depth > 1) try tensors.append(gpa, .{ .name = "b_h", .off = o, .len = a.d_h });
+    try tensors.append(gpa, .{ .name = "W_o", .off = l.w_o, .len = a.d_h * (a.d_v + a.d_h) });
+    try tensors.append(gpa, .{ .name = "b_o", .off = l.b_o, .len = a.d_h });
+    if (l.prelu) |o| try tensors.append(gpa, .{ .name = "prelu", .off = o, .len = 1 });
+    if (l.bn_w) |o| try tensors.append(gpa, .{ .name = "bn_w", .off = o, .len = a.d_h });
+    if (l.bn_b) |o| try tensors.append(gpa, .{ .name = "bn_b", .off = o, .len = a.d_h });
+    for (l.ffn_w, l.ffn_b, l.ffn_in, l.ffn_out, 0..) |wo, bo, in, out, k| {
+        _ = k;
+        try tensors.append(gpa, .{ .name = "ffn_w", .off = wo, .len = in * out });
+        try tensors.append(gpa, .{ .name = "ffn_b", .off = bo, .len = out });
+    }
+    // The gradients of W_h and b_h are zero at depth 1 on every side.
+    if (a.depth == 1) for (gg[l.w_h..][0 .. a.d_h * a.d_h]) |x| try std.testing.expectEqual(@as(f32, 0), x);
+
+    var failed = false;
+    const Check = struct {
+        fn one(name: []const u8, case: []const u8, eg: anytype, ec: anytype, st: *Stats, rep: bool, fail: *bool) void {
+            const bound = factor * ec.norm + floor_rel;
+            const ok = eg.norm <= bound and std.math.isFinite(eg.norm);
+            st.count += 1;
+            st.worst_ratio = @max(st.worst_ratio, eg.norm / @max(ec.norm, 1e-12));
+            st.worst_gpu = @max(st.worst_gpu, eg.norm);
+            st.gpu_errs.append(std.testing.allocator, eg.norm) catch {};
+            st.cpu_errs.append(std.testing.allocator, ec.norm) catch {};
+            if (rep or !ok) std.debug.print("{s:<28} {s:<8} gpu {e:>9.2} (max {e:>9.2})  cpu-f32 {e:>9.2} (max {e:>9.2}){s}\n", .{ case, name, eg.norm, eg.max, ec.norm, ec.max, if (ok) "" else "  FAIL" });
+            if (!ok) fail.* = true;
+        }
+    };
+    for (tensors.items) |t| {
+        const ref = g64[t.off..][0..t.len];
+        Check.one(t.name, c.name, relErr(f32, gg[t.off..][0..t.len], ref), relErr(f32, g32[t.off..][0..t.len], ref), stats, report, &failed);
+    }
+    Check.one("outputs", c.name, relErr(f32, out_g, out64), relErr(f32, out32, out64), stats, report, &failed);
+    if (a.batch_norm) {
+        Check.one("bn_mean", c.name, relErr(f32, bng_mean, bn64_mean), relErr(f32, bn32_mean, bn64_mean), stats, report, &failed);
+        Check.one("bn_var", c.name, relErr(f32, bng_var, bn64_var), relErr(f32, bn32_var, bn64_var), stats, report, &failed);
+    }
+    if (count > 0) {
+        const el = @abs(loss_g - loss64) / @abs(loss64);
+        const cl = @abs(loss32 - loss64) / @abs(loss64);
+        if (report or el > factor * cl + floor_rel) std.debug.print("{s:<28} loss     gpu {e:>9.2}  cpu-f32 {e:>9.2}\n", .{ c.name, el, cl });
+        if (el > factor * cl + floor_rel) failed = true;
+    } else {
+        // No present target: the gradient is zero everywhere.
+        for (gg) |x| try std.testing.expectEqual(@as(f32, 0), x);
+    }
+    if (failed) return error.GpuGradientMismatch;
+}
+
+const sizes_small = [_]usize{ 3, 6, 1, 5, 2, 9, 12 };
+const sizes_one = [_]usize{7};
+const sizes_single_atom = [_]usize{ 1, 1, 1 };
+// A realistic batch: 64 molecules of 5 to 40 atoms (W_h's gradient is a
+// product with k in the thousands, split along k on the GPU).
+const sizes_64 = blk: {
+    var s: [64]usize = undefined;
+    for (&s, 0..) |*x, i| x.* = 5 + (i * 37) % 36;
+    break :blk s;
+};
+
+fn cases(buf: []Case) []Case {
+    const base: net.Arch = .{ .d_v = 72, .d_e = 14, .d_h = 32, .depth = 3, .ffn_hidden = &.{24}, .task = .regression, .n_tasks = 1 };
+    var n: usize = 0;
+    const add = struct {
+        fn f(b: []Case, i: *usize, c: Case) void {
+            b[i.*] = c;
+            i.* += 1;
+        }
+    }.f;
+    add(buf, &n, .{ .name = "default", .arch = base, .sizes = &sizes_small });
+    var a = base;
+    a.depth = 1;
+    add(buf, &n, .{ .name = "depth 1", .arch = a, .sizes = &sizes_small });
+    a = base;
+    a.message_bias = true;
+    a.undirected = true;
+    a.depth = 4;
+    add(buf, &n, .{ .name = "bias undirected depth 4", .arch = a, .sizes = &sizes_small });
+    a = base;
+    a.aggregation = .mean;
+    a.ffn_hidden = &.{ 24, 16 };
+    add(buf, &n, .{ .name = "mean, 2 hidden layers", .arch = a, .sizes = &sizes_small });
+    a = base;
+    a.aggregation = .sum;
+    a.ffn_hidden = &.{};
+    add(buf, &n, .{ .name = "sum, no hidden layer", .arch = a, .sizes = &sizes_small });
+    a = base;
+    a.batch_norm = true;
+    add(buf, &n, .{ .name = "batch norm", .arch = a, .sizes = &sizes_small });
+    a = base;
+    a.dropout = 0.3;
+    a.ffn_hidden = &.{ 24, 20 };
+    add(buf, &n, .{ .name = "dropout 0.3", .arch = a, .sizes = &sizes_small });
+    inline for (.{ net.Activation{ .leaky_relu = 0.01 }, net.Activation{ .elu = 1.0 }, net.Activation.tanh, net.Activation.prelu }, .{ "leakyrelu + dropout", "elu + dropout", "tanh + dropout", "prelu + dropout" }) |act, name| {
+        a = base;
+        a.activation = act;
+        a.dropout = 0.2;
+        a.ffn_hidden = &.{ 24, 20 };
+        add(buf, &n, .{ .name = name, .arch = a, .sizes = &sizes_small });
+    }
+    a = base;
+    a.activation = .prelu;
+    a.batch_norm = true;
+    a.message_bias = true;
+    add(buf, &n, .{ .name = "prelu + bn + bias", .arch = a, .sizes = &sizes_small });
+    a = base;
+    a.task = .classification;
+    a.n_tasks = 3;
+    add(buf, &n, .{ .name = "classification, 3 tasks", .arch = a, .sizes = &sizes_small, .missing = 0.3, .weighted = true, .task_weights = true });
+    a = base;
+    a.task = .multiclass;
+    a.n_tasks = 2;
+    a.n_classes = 4;
+    add(buf, &n, .{ .name = "multiclass 2 x 4", .arch = a, .sizes = &sizes_small, .missing = 0.2, .weighted = true });
+    a = base;
+    a.n_tasks = 4;
+    add(buf, &n, .{ .name = "regression 4 tasks, weights", .arch = a, .sizes = &sizes_small, .missing = 0.4, .weighted = true, .task_weights = true });
+    add(buf, &n, .{ .name = "all targets missing", .arch = base, .sizes = &sizes_small, .missing = 1.0 });
+    add(buf, &n, .{ .name = "batch of one", .arch = base, .sizes = &sizes_one });
+    add(buf, &n, .{ .name = "single atoms, no bonds", .arch = base, .sizes = &sizes_single_atom });
+    a = base;
+    a.batch_norm = true;
+    add(buf, &n, .{ .name = "bn, single atoms", .arch = a, .sizes = &sizes_single_atom });
+    a = base;
+    a.d_h = 300;
+    a.ffn_hidden = &.{300};
+    add(buf, &n, .{ .name = "d_h 300, 64 molecules", .arch = a, .sizes = &sizes_64 });
+    a.dropout = 0.1;
+    a.batch_norm = true;
+    a.undirected = true;
+    a.message_bias = true;
+    add(buf, &n, .{ .name = "d_h 300, all options", .arch = a, .sizes = &sizes_64, .missing = 0.1, .weighted = true });
+    a = base;
+    a.d_h = 600;
+    a.depth = 5;
+    a.ffn_hidden = &.{ 600, 600 };
+    add(buf, &n, .{ .name = "d_h 600 depth 5", .arch = a, .sizes = &sizes_64 });
+    return buf[0..n];
+}
+
+test "GPU gradients, outputs and losses against the CPU's (f64 reference)" {
+    const gpa = std.testing.allocator;
+    var diag: gpu.Diag = .{};
+    const ctx = gpu.Context.init(gpa, &diag) catch |err| {
+        if (err == error.MetalUnavailable) return error.SkipZigTest;
+        std.debug.print("{s}\n", .{diag.message()});
+        return err;
+    };
+    defer ctx.deinit();
+    const report = std.c.getenv("ZCHEMPROP_GPU_REPORT") != null;
+    var buf: [40]Case = undefined;
+    var stats: Stats = .{};
+    defer stats.gpu_errs.deinit(gpa);
+    defer stats.cpu_errs.deinit(gpa);
+    for (cases(&buf)) |c| {
+        for ([_]u64{ 1, 2, 3 }) |seed| {
+            runCase(gpa, ctx, c, seed, &stats, report) catch |err| {
+                std.debug.print("case '{s}' seed {d}: {t} {s}\n", .{ c.name, seed, err, ctx.diag.message() });
+                return err;
+            };
+        }
+    }
+    if (report) {
+        std.mem.sortUnstable(f64, stats.gpu_errs.items, {}, std.sort.asc(f64));
+        std.mem.sortUnstable(f64, stats.cpu_errs.items, {}, std.sort.asc(f64));
+        const q = struct {
+            fn at(xs: []const f64, p: f64) f64 {
+                return xs[@min(xs.len - 1, @as(usize, @intFromFloat(p * @as(f64, @floatFromInt(xs.len)))))];
+            }
+        }.at;
+        std.debug.print("{d} comparisons; relative error of a tensor, median / 90% / 99% / max:\n  gpu     {e:.2} {e:.2} {e:.2} {e:.2}\n  cpu f32 {e:.2} {e:.2} {e:.2} {e:.2}\n  largest gpu / cpu ratio {d:.2}\n", .{ stats.count, q(stats.gpu_errs.items, 0.5), q(stats.gpu_errs.items, 0.9), q(stats.gpu_errs.items, 0.99), stats.gpu_errs.items[stats.gpu_errs.items.len - 1], q(stats.cpu_errs.items, 0.5), q(stats.cpu_errs.items, 0.9), q(stats.cpu_errs.items, 0.99), stats.cpu_errs.items[stats.cpu_errs.items.len - 1], stats.worst_ratio });
+    }
+}

@@ -67,7 +67,9 @@ pub const Context = struct {
     dev: metal.Device,
     diag: Diag = .{},
     pipelines: [n_kernels]metal.Pipeline = undefined,
-    inflight: std.ArrayList(metal.CommandBuffer) = .empty,
+    /// Committed command buffers not yet waited for, oldest first, with
+    /// their sequence numbers (1, 2, ...).
+    inflight: std.ArrayList(InFlight) = .empty,
     retired: std.ArrayList(Buffer) = .empty,
     /// Split-K partial products.
     split_ws: ?Buffer = null,
@@ -79,8 +81,12 @@ pub const Context = struct {
     gpu_seconds: f64 = 0,
     committed: u64 = 0,
     dispatches: u64 = 0,
+    kernel_times: ?[]f64 = null,
+    kernel_counts: ?[]u64 = null,
 
     const n_kernels = std.enums.values(Kernel).len;
+
+    const InFlight = struct { cb: metal.CommandBuffer, seq: u64 };
 
     /// Opens the GPU and compiles the kernels. On failure `diag` says why.
     pub fn init(gpa: Allocator, diag: *Diag) metal.Error!*Context {
@@ -102,17 +108,30 @@ pub const Context = struct {
             self.pipelines[i] = try self.dev.pipeline(@tagName(k), diag);
             built += 1;
         }
+        if (std.c.getenv("ZCHEMPROP_GPU_KERNEL_TIMES") != null) {
+            self.kernel_times = gpa.alloc(f64, n_kernels) catch null;
+            self.kernel_counts = gpa.alloc(u64, n_kernels) catch null;
+            if (self.kernel_times == null or self.kernel_counts == null) {
+                self.kernel_times = null;
+                self.kernel_counts = null;
+            } else {
+                @memset(self.kernel_times.?, 0);
+                @memset(self.kernel_counts.?, 0);
+            }
+        }
         return self;
     }
 
     pub fn deinit(self: *Context) void {
         self.drain() catch {};
-        for (self.inflight.items) |cb| cb.releaseIt();
+        for (self.inflight.items) |f| f.cb.releaseIt();
         self.inflight.deinit(self.gpa);
         for (self.retired.items) |b| b.deinit();
         self.retired.deinit(self.gpa);
         if (self.split_ws) |b| b.deinit();
         for (self.pipelines) |p| metal.release(p.obj);
+        if (self.kernel_times) |x| self.gpa.free(x);
+        if (self.kernel_counts) |x| self.gpa.free(x);
         self.dev.deinit();
         self.gpa.destroy(self);
     }
@@ -169,11 +188,12 @@ pub const Context = struct {
         self.enc = null;
         self.cb = null;
         cb.retainIt();
-        self.inflight.append(self.gpa, cb) catch {
+        self.inflight.append(self.gpa, .{ .cb = cb, .seq = self.committed + 1 }) catch {
             cb.commit();
             self.pool.?.pop();
             self.pool = null;
             defer cb.releaseIt();
+            self.committed += 1;
             try cb.wait(&self.diag);
             return;
         };
@@ -188,12 +208,32 @@ pub const Context = struct {
     pub fn waitFor(self: *Context, keep: usize) metal.Error!void {
         const t0 = profile.start(self.prof);
         defer profile.stop(self.prof, .gpu_wait, t0);
-        while (self.inflight.items.len > keep) {
-            const cb = self.inflight.orderedRemove(0);
-            defer cb.releaseIt();
-            try cb.wait(&self.diag);
-            if (self.prof != null) self.gpu_seconds += cb.gpuSeconds();
-        }
+        while (self.inflight.items.len > keep) try self.waitOldest();
+    }
+
+    fn waitOldest(self: *Context) metal.Error!void {
+        const f = self.inflight.orderedRemove(0);
+        defer f.cb.releaseIt();
+        try f.cb.wait(&self.diag);
+        if (self.prof != null or self.kernel_times != null) self.gpu_seconds += f.cb.gpuSeconds();
+    }
+
+    /// The sequence number of the last committed command buffer.
+    pub fn lastSeq(self: *const Context) u64 {
+        return self.committed;
+    }
+
+    /// Waits until command buffer `seq` and every earlier one have
+    /// completed (and were checked).
+    pub fn waitSeq(self: *Context, seq: u64) metal.Error!void {
+        const t0 = profile.start(self.prof);
+        defer profile.stop(self.prof, .gpu_wait, t0);
+        while (self.inflight.items.len > 0 and self.inflight.items[0].seq <= seq) try self.waitOldest();
+    }
+
+    /// Whether command buffer `seq` may still be running.
+    pub fn inflightSeq(self: *const Context, seq: u64) bool {
+        return self.inflight.items.len > 0 and self.inflight.items[0].seq <= seq;
     }
 
     /// Waits for every command buffer, then releases retired buffers.
@@ -212,7 +252,7 @@ pub const Context = struct {
         const p = self.pipeline(k);
         e.setPipeline(p);
         e.dispatchThreads(.{ .width = n }, .{ .width = @min(256, p.max_threads) });
-        self.dispatches += 1;
+        self.dispatched(k);
     }
 
     /// A 2D grid `w x h` (x fastest), threadgroups of `tw x th`.
@@ -221,7 +261,7 @@ pub const Context = struct {
         const e = self.enc.?;
         e.setPipeline(self.pipeline(k));
         e.dispatchThreads(.{ .width = w, .height = h }, .{ .width = tw, .height = th });
-        self.dispatches += 1;
+        self.dispatched(k);
     }
 
     /// `groups` threadgroups of `threads` threads.
@@ -230,7 +270,32 @@ pub const Context = struct {
         const e = self.enc.?;
         e.setPipeline(self.pipeline(k));
         e.dispatchGroups(groups, .{ .width = threads });
+        self.dispatched(k);
+    }
+
+    /// Counts a dispatch. With `kernel_times` (`ZCHEMPROP_GPU_KERNEL_TIMES`
+    /// in the environment, for profiling only) every dispatch is committed
+    /// and waited for on its own, and its GPU time is added to its kernel.
+    pub fn dispatched(self: *Context, k: Kernel) void {
         self.dispatches += 1;
+        const kt = self.kernel_times orelse return;
+        self.commit() catch return;
+        const before = self.gpu_seconds;
+        self.waitFor(0) catch {};
+        kt[@backingInt(k)] += self.gpu_seconds - before;
+        self.kernel_counts.?[@backingInt(k)] += 1;
+        self.begin() catch {};
+    }
+
+    pub fn reportKernelTimes(self: *const Context, w: *std.Io.Writer) !void {
+        const kt = self.kernel_times orelse return;
+        var total: f64 = 0;
+        for (kt) |x| total += x;
+        try w.print("zchemprop: GPU time per kernel (each dispatch alone; {d:.3} s in all)\n", .{total});
+        for (std.enums.values(Kernel), kt, self.kernel_counts.?) |k, t, c| {
+            if (c == 0) continue;
+            try w.print("  {s:<18} {d:>9.3} s {d:>5.1}%  {d:>8} calls {d:>9.1} us/call\n", .{ @tagName(k), t, 100 * t / total, c, t * 1e6 / @as(f64, @floatFromInt(c)) });
+        }
     }
 
     pub fn setBuf(self: *Context, b: Buffer, offset_bytes: usize, index: usize) void {
@@ -314,15 +379,16 @@ pub const Context = struct {
         e.setBuffer(ws, 0, 4);
         e.setBytes(std.mem.asBytes(&params), 5);
         e.dispatchGroups(.{ .width = (N + bn - 1) / bn, .height = (M + bm - 1) / bm, .depth = @max(splits, 1) }, .{ .width = 128 });
-        self.dispatches += 1;
+        self.dispatched(kernel);
         if (splits > 1) {
-            e.setPipeline(self.pipeline(.gemm_reduce));
-            e.setBuffer(ws, 0, 0);
-            e.setBuffer(c.buf, c.off * 4, 1);
-            if (bias) |v| e.setBuffer(v.buf, v.off * 4, 2) else e.setBuffer(c.buf, c.off * 4, 2);
-            e.setBytes(std.mem.asBytes(&params), 3);
-            e.dispatchThreads(.{ .width = N, .height = M }, .{ .width = 32, .height = 8 });
-            self.dispatches += 1;
+            const e2 = self.enc.?;
+            e2.setPipeline(self.pipeline(.gemm_reduce));
+            e2.setBuffer(ws, 0, 0);
+            e2.setBuffer(c.buf, c.off * 4, 1);
+            if (bias) |v| e2.setBuffer(v.buf, v.off * 4, 2) else e2.setBuffer(c.buf, c.off * 4, 2);
+            e2.setBytes(std.mem.asBytes(&params), 3);
+            e2.dispatchThreads(.{ .width = N, .height = M }, .{ .width = 32, .height = 8 });
+            self.dispatched(.gemm_reduce);
         }
     }
 

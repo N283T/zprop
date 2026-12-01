@@ -84,6 +84,20 @@ pub fn build(b: *std.Build) void {
         .filters = test_filters,
     });
     test_step.dependOn(&b.addRunArtifact(training_tests).step);
+    // The GPU passes against the CPU's (skipped without a Metal device).
+    const gpu_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "zchem", .module = zchem },
+                .{ .name = "zchemprop", .module = lib },
+            },
+        }),
+        .filters = test_filters,
+    });
+    test_step.dependOn(&b.addRunArtifact(gpu_tests).step);
     const cli_tests = b.addTest(.{ .root_module = exe.root_module, .filters = test_filters });
     test_step.dependOn(&b.addRunArtifact(cli_tests).step);
 }

@@ -25,6 +25,9 @@ const writer = @import("writer.zig");
 const model_mod = @import("model.zig");
 const Team = @import("team.zig").Team;
 const profile = @import("profile.zig");
+const gpu = @import("gpu.zig");
+const gpu_train = @import("gpu_train.zig");
+const gpu_model = @import("gpu_model.zig");
 
 pub const Tracking = union(enum) {
     val_loss,
@@ -116,6 +119,9 @@ pub const Env = struct {
     trace: bool = false,
     /// `--profile`: time per phase.
     prof: ?*profile.Profile = null,
+    /// `--accelerator mps`: train, validate and predict on the GPU (the
+    /// fast track; the CPU builds the batches and computes the metrics).
+    gpu: ?*gpu.Context = null,
 };
 
 /// What the comparison with chemprop's instrumented run looks at: the
@@ -423,6 +429,22 @@ pub const Replicate = struct {
         const batch_rows = try gpa.alloc(u32, s.batch_size);
         defer gpa.free(batch_rows);
 
+        // GPU: every buffer sized for the largest batch of the training and
+        // validation molecules; the parameters live on the GPU and come
+        // back to `params` after every epoch.
+        var gt: ?gpu_train.Trainer = null;
+        defer if (gt) |*t| t.deinit();
+        const gpu_counts = try gpa.alloc(usize, if (env.gpu != null) spe else 0);
+        defer gpa.free(gpu_counts);
+        const gpu_lrs = try gpa.alloc(f64, if (env.gpu != null) spe else 0);
+        defer gpa.free(gpu_lrs);
+        if (env.gpu) |ctx| {
+            const bounds = try self.gpuBounds();
+            gt = try gpu_train.Trainer.init(ctx, gpa, a, l, bounds, spe, s.task_weights);
+            try gt.?.setParams(params, bn_mean, bn_var);
+            try gt.?.reserveEval(self.sets.val.len);
+        }
+
         var trace: ?*Trace = null;
         if (env.trace) {
             trace = try arena.create(Trace);
@@ -439,6 +461,40 @@ pub const Replicate = struct {
                 const hi = @min(lo + s.batch_size, self.order.len);
                 const br = batch_rows[0 .. hi - lo];
                 for (br, self.order[lo..hi]) |*r, pos| r.* = self.sets.train[pos];
+                if (gt) |*t| {
+                    // The step on the GPU; this thread goes on to build the
+                    // next batch while it runs.
+                    const ctx = t.ctx;
+                    const set = step % 2;
+                    try ctx.waitSeq(t.inputs[set].last_use);
+                    const t_batch = profile.start(env.prof);
+                    const g = try batcher.fill(gpa, self.data, br, self.y_scaled);
+                    var count: usize = 0;
+                    for (batcher.y.items) |v| count += @intFromBool(!std.math.isNan(v));
+                    profile.stop(env.prof, .batch, t_batch);
+                    const t_copy = profile.start(env.prof);
+                    try t.upload(set, g, batcher.y.items, batcher.w.items);
+                    profile.stop(env.prof, .gpu_copy, t_copy);
+                    if (count == 0 and !warned_empty) {
+                        warned_empty = true;
+                        env.log.print("zchemprop: a training batch has no target values; its gradient is taken as 0 (chemprop's loss would be NaN)\n", .{}) catch {};
+                    }
+                    lr = learningRate(step, warmup, cooldown, s.init_lr, s.max_lr, s.final_lr);
+                    const t_enc = profile.start(env.prof);
+                    try ctx.begin();
+                    try t.forward(set, .train, if (a.dropout > 0) dropout.at(step, 0) else null);
+                    t.loss(set, count, b);
+                    try t.backward(set);
+                    step += 1;
+                    t.optimizer(step, lr, s.grad_clip);
+                    try ctx.commit();
+                    profile.stop(env.prof, .gpu_encode, t_enc);
+                    t.inputs[set].last_use = ctx.lastSeq();
+                    gpu_counts[b] = count;
+                    gpu_lrs[b] = lr;
+                    if (a.batch_norm) bn.batches += 1;
+                    continue;
+                }
                 const t_batch = profile.start(env.prof);
                 const g = try batcher.fill(gpa, self.data, br, self.y_scaled);
                 profile.stop(env.prof, .batch, t_batch);
@@ -466,6 +522,21 @@ pub const Replicate = struct {
                     try tr.count.append(arena, ls.count);
                 }
             }
+            if (gt) |*t| {
+                // The step losses (GPU sums) and the parameters, once the
+                // epoch's steps have completed.
+                const slots = try t.lossSlots(spe);
+                for (slots, gpu_counts, gpu_lrs) |total, count, step_lr| {
+                    const ls: loss_mod.Sum = .{ .total = total, .count = count };
+                    epoch_loss.add(ls);
+                    if (trace) |tr| {
+                        try tr.lr.append(arena, step_lr);
+                        try tr.loss.append(arena, ls.value());
+                        try tr.count.append(arena, ls.count);
+                    }
+                }
+                try t.readParams(params, bn_mean, bn_var);
+            }
             const train_loss = epoch_loss.value();
             var row: EpochRow = .{
                 .epoch = epoch,
@@ -479,7 +550,10 @@ pub const Replicate = struct {
             if (has_val) {
                 const t_val = profile.start(env.prof);
                 defer profile.stop(env.prof, .validation, t_val);
-                const ev = try self.evaluate(&eval_net, params, &bn, &cache, &batcher, self.sets.val, self.y_scaled, kind);
+                const ev = if (gt) |*t|
+                    try self.evaluateGpu(t, &batcher, self.sets.val, self.y_scaled, kind)
+                else
+                    try self.evaluate(&eval_net, params, &bn, &cache, &batcher, self.sets.val, self.y_scaled, kind);
                 row.val_loss = ev.loss;
                 for (s.metrics, row.metrics) |mt, *v| v.* = try metrics_mod.pooled(gpa, mt, ev.data(self.data.t, a));
                 gpa.free(ev.preds);
@@ -578,25 +652,94 @@ pub const Replicate = struct {
             const out = try the_net.forward(params, bn, g, cache, .{ .mode = .eval });
             sum.add(loss_mod.compute(f32, kind, out, batcher.y.items, batcher.w.items, self.settings.task_weights, a.n_classes, null));
             @memcpy(targets[lo * t .. hi * t], batcher.y.items);
-            const dst = preds[lo * width .. hi * width];
-            switch (a.task) {
-                .regression => for (dst, out) |*d, o| {
-                    d.* = o;
-                },
-                .classification => for (dst, out) |*d, o| {
-                    d.* = loss_mod.sigmoid(f32, o);
-                },
-                .multiclass => {
-                    const k = a.n_classes;
-                    var i: usize = 0;
-                    while (i < out.len) : (i += k) {
-                        var buf: [64]f32 = undefined;
-                        @memcpy(buf[0..k], out[i..][0..k]);
-                        @import("tensor.zig").softmax(buf[0..k]);
-                        for (dst[i..][0..k], buf[0..k]) |*d, v| d.* = v;
-                    }
-                },
-            }
+            transformPreds(a, out, preds[lo * width .. hi * width]);
+        }
+        return .{ .loss = sum.value(), .preds = preds, .targets = targets, .n = rows.len };
+    }
+
+    /// `forward()` outputs as the validation metrics see them.
+    fn transformPreds(a: net.Arch, out: []const f32, dst: []f64) void {
+        switch (a.task) {
+            .regression => for (dst, out) |*d, o| {
+                d.* = o;
+            },
+            .classification => for (dst, out) |*d, o| {
+                d.* = loss_mod.sigmoid(f32, o);
+            },
+            .multiclass => {
+                const k = a.n_classes;
+                var i: usize = 0;
+                while (i < out.len) : (i += k) {
+                    var buf: [64]f32 = undefined;
+                    @memcpy(buf[0..k], out[i..][0..k]);
+                    @import("tensor.zig").softmax(buf[0..k]);
+                    for (dst[i..][0..k], buf[0..k]) |*d, v| d.* = v;
+                }
+            },
+        }
+    }
+
+    /// The largest batch of the training and validation molecules.
+    fn gpuBounds(self: *Replicate) !gpu_train.Bounds {
+        const gpa = self.env.gpa;
+        const n = self.sets.train.len + self.sets.val.len;
+        const atoms = try gpa.alloc(usize, n);
+        defer gpa.free(atoms);
+        const edges = try gpa.alloc(usize, n);
+        defer gpa.free(edges);
+        for (self.sets.train, 0..) |r, i| {
+            atoms[i] = self.data.graphs[r].n_atoms;
+            edges[i] = self.data.graphs[r].n_edges;
+        }
+        for (self.sets.val, self.sets.train.len..) |r, i| {
+            atoms[i] = self.data.graphs[r].n_atoms;
+            edges[i] = self.data.graphs[r].n_edges;
+        }
+        return gpu_train.Bounds.of(gpa, atoms, edges, self.settings.batch_size);
+    }
+
+    /// `evaluate` on the GPU: the forward passes there, the losses and the
+    /// transformed predictions here from the outputs.
+    fn evaluateGpu(self: *Replicate, t: *gpu_train.Trainer, batcher: *Batcher, rows: []const u32, y: []const f32, kind: loss_mod.Kind) !Eval {
+        const gpa = self.env.gpa;
+        const a = self.settings.arch;
+        const tt = self.data.t;
+        const width = a.nOut();
+        const bs = self.settings.batch_size;
+        const ctx = t.ctx;
+        var set: usize = 0;
+        var lo: usize = 0;
+        while (lo < rows.len) : (lo += bs) {
+            const hi = @min(lo + bs, rows.len);
+            try ctx.waitSeq(t.inputs[set].last_use);
+            const g = try batcher.fill(gpa, self.data, rows[lo..hi], y);
+            try t.upload(set, g, batcher.y.items, batcher.w.items);
+            try ctx.begin();
+            try t.forward(set, .eval, null);
+            t.keepOutput(set, lo);
+            try ctx.commit();
+            t.inputs[set].last_use = ctx.lastSeq();
+            set ^= 1;
+        }
+        try ctx.drain();
+        const outs = t.eval_out.?.slice(f32)[0 .. rows.len * width];
+        const preds = try gpa.alloc(f64, rows.len * width);
+        errdefer gpa.free(preds);
+        const targets = try gpa.alloc(f32, rows.len * tt);
+        errdefer gpa.free(targets);
+        const wts = try gpa.alloc(f32, rows.len);
+        defer gpa.free(wts);
+        for (rows, 0..) |r, i| {
+            @memcpy(targets[i * tt ..][0..tt], y[r * tt ..][0..tt]);
+            wts[i] = self.data.w[r];
+        }
+        var sum: loss_mod.Sum = .{};
+        lo = 0;
+        while (lo < rows.len) : (lo += bs) {
+            const hi = @min(lo + bs, rows.len);
+            const out = outs[lo * width .. hi * width];
+            sum.add(loss_mod.compute(f32, kind, out, targets[lo * tt .. hi * tt], wts[lo..hi], self.settings.task_weights, a.n_classes, null));
+            transformPreds(a, out, preds[lo * width .. hi * width]);
         }
         return .{ .loss = sum.value(), .preds = preds, .targets = targets, .n = rows.len };
     }
@@ -647,16 +790,28 @@ pub const Replicate = struct {
         const rows = self.sets.@"test";
         const width = m.outputSize();
         const preds = try arena.alloc(f32, rows.len * width);
-        var ws: model_mod.Workspace = .{};
-        defer ws.deinit(gpa);
-        var bg = featurize.BatchGraph.init(m.d_v, m.d_e);
-        defer bg.deinit(gpa);
-        var lo: usize = 0;
-        while (lo < rows.len) : (lo += s.batch_size) {
-            const hi = @min(lo + s.batch_size, rows.len);
-            bg.clear();
-            for (rows[lo..hi]) |r| try bg.append(gpa, &self.data.graphs[r]);
-            try model_mod.predict(&m, gpa, &ws, &bg, preds[lo * width .. hi * width]);
+        if (env.gpu) |ctx| {
+            // As `zchemprop predict --accelerator mps` computes them.
+            var gm = try gpu_model.Model.init(ctx, gpa, &m);
+            defer gm.deinit();
+            var runner = gpu_model.Runner.init(ctx, gpa, m.d_v, m.d_e);
+            defer runner.deinit();
+            const graphs = try gpa.alloc(?featurize.MolGraph, rows.len);
+            defer gpa.free(graphs);
+            for (graphs, rows) |*g, r| g.* = self.data.graphs[r];
+            try runner.run(&gm, graphs, s.batch_size, null, width, preds);
+        } else {
+            var ws: model_mod.Workspace = .{};
+            defer ws.deinit(gpa);
+            var bg = featurize.BatchGraph.init(m.d_v, m.d_e);
+            defer bg.deinit(gpa);
+            var lo: usize = 0;
+            while (lo < rows.len) : (lo += s.batch_size) {
+                const hi = @min(lo + s.batch_size, rows.len);
+                bg.clear();
+                for (rows[lo..hi]) |r| try bg.append(gpa, &self.data.graphs[r]);
+                try model_mod.predict(&m, gpa, &ws, &bg, preds[lo * width .. hi * width]);
+            }
         }
         result.test_preds = preds;
         // Metrics on the raw targets, each task alone, then the mean.
