@@ -1,0 +1,27 @@
+[project]
+name = "zchemprop-oracle"
+version = "0"
+description = "Test oracle for zchemprop: chemprop (Python) from a local checkout. Not a runtime dependency."
+requires-python = ">=3.12,<3.14"
+dependencies = ["chemprop", "rdkit==2026.9.2"]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+chemprop = { path = "../../chemprop/chemprop", editable = true }
+
+[dependency-groups]
+dev = ["ruff", "ty"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.ty.environment]
+# chemprop is installed editable from the sibling checkout; ty does not
+# follow setuptools' editable finder.
+extra-paths = ["../../chemprop/chemprop"]

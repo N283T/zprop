@@ -1,0 +1,10 @@
+.{
+    .name = .zchemprop,
+    .version = "0.1.0",
+    .fingerprint = 0xd208cfdcf6e9ec0f,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .zchem = .{ .path = "../zchem" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "tests", "README.md" },
+}

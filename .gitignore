@@ -1,0 +1,6 @@
+zig-out/
+.zig-cache/
+work/
+.venv/
+__pycache__/
+*.pyc
