@@ -14,8 +14,8 @@ exactly on ordinary organic molecules.
 
 ## Build
 
-Zig 0.17.1 and a zchem checkout next to this one (`../zchem`, branch
-`feature/rdkit-atom-values` or later, which has `zchem.rdkit_props`):
+Zig 0.17.1 and a zchem checkout next to this one (`../zchem`, on a `main`
+that has `zchem.rdkit_props`, added by N283T/zchem#166):
 
 ```bash
 zig build -Doptimize=ReleaseFast        # zig-out/bin/zchemprop

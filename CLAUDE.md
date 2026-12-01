@@ -3,7 +3,7 @@
 chemprop v2 in Zig: inference (`predict`, `fingerprint`) and training
 (`train`: hand-written backward passes, Adam, chemprop's schedule, splits and
 outputs). Depends on zchem (`../zchem`, path dependency, module `zchem`),
-which needs `zchem.rdkit_props` (branch `feature/rdkit-atom-values` or later).
+which needs `zchem.rdkit_props` (zchem's `main`, N283T/zchem#166 or later).
 
 ## Build & test
 
