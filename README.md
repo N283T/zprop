@@ -164,7 +164,8 @@ What zchemprop reproduces (details with chemprop's file and line numbers in
   metrics per task then averaged, and the written model (`best.pt`), which
   Python chemprop loads with `strict=True`.
 
-The same command and seed write the same bytes whatever the thread count:
+On the CPU (the default), the same command and seed write the same bytes
+whatever the thread count:
 work is split into fixed pieces (matrix tiles, row and element chunks), each
 computed the same way by whichever thread runs it. The matrix products give
 the same bits with the SIMD kernel and the SME kernel (Apple M4), so a run is
@@ -304,6 +305,115 @@ Test RMSE is dominated by one test molecule far outside the training range
 (an error of 13 to 15 log units in every run) and varies between 0.62 and
 0.88 for both programs.
 
+## GPU (Apple silicon, Metal)
+
+`--accelerator mps` (or `gpu`, `metal`) runs `train`, `predict` and
+`fingerprint` on the Apple GPU through Metal; `cpu` and `auto` (the default)
+run on the CPU. Apple silicon Macs only (M1 and later, GPU family Apple7);
+on other machines, or when Metal cannot be used, the command stops with the
+reason before it writes anything: it never falls back to the CPU on its
+own. Nothing beyond the system frameworks is needed: the shaders are
+compiled from source when the GPU is opened (Metal caches the result), so a build needs
+neither Xcode's `metal` tool nor an Objective-C compiler.
+
+```bash
+zchemprop train -i data.csv -o OUT --pytorch-seed 0 --accelerator mps
+zchemprop predict -i molecules.csv -o preds.csv --model-paths model.pt --accelerator mps
+```
+
+What runs where (also printed when the GPU is opened): on the GPU, message
+passing, aggregation, batch norm, the FFN, the loss and its gradient, the
+backward pass, gradient clipping and Adam, validation and the test
+predictions; on the CPU, reading, featurization, splits, building each
+batch (while the GPU runs the previous one), the predictor heads (sigmoid,
+softmax, unscaling, ...), metrics and writing. Every option of `train`,
+`predict` and `fingerprint` works on the GPU (`featurize` runs on the CPU
+only and refuses `--accelerator mps`).
+
+**What is guaranteed.** The GPU computes in float32 like the CPU, and
+differs from it by rounding only:
+
+- Inference: the matrix products are the CPU's arithmetic (one fused
+  multiply-add chain per value, in the same order), and so are the gathers,
+  aggregation, batch norm and the ReLU family; on the bundled models and the
+  random variants 91% of predictions (20,000 molecules: 1.86 million predictions) are the CPU's bits, the largest
+  difference is 2e-6 absolute (1.1e-5 relative), and no value is outside
+  `1e-5 + 1e-4 |x|`. The rest comes from Metal's exp, tanh and log (ELU,
+  SELU, tanh, attentive aggregation). On 1,000,000 ChEMBL molecules the
+  bundled 300-wide ReLU model's GPU predictions are the CPU's, character
+  for character.
+- A molecule's prediction does not depend on the batch it is in or on
+  `-b`, and the same GPU command gives the same bytes every time (all
+  reductions run in a fixed order; no atomics).
+- Training: the gradients of one step differ from the CPU's by float32
+  rounding (other summation orders in some reductions and in the split
+  weight-gradient products): against an exact (float64) reference, the
+  GPU's error is distributed like the CPU's own (median 1.5e-7 relative per
+  tensor against 1.6e-7, at most 5 times the CPU's on any tensor; see
+  `tests/gpu.zig`). Dropout masks are the CPU's. Over a run, float32
+  training amplifies rounding (see "Agreement with chemprop"), so a GPU run
+  and a CPU run of the same seed end as two draws of the same distribution:
+  over 5 seeds the held-out metrics of the two differ by less than the
+  seed-to-seed spread (table below).
+- `best.pt` files written by GPU runs load in Python chemprop with
+  `strict=True` and predict what zchemprop predicts.
+
+**What is not guaranteed.** GPU results are not the CPU's bytes (use the CPU
+when you need those: they do not depend on the thread count or the
+machine); they may change with the GPU model or a macOS update; long runs
+diverge from the CPU run of the same seed as described.
+
+Memory: training allocates every GPU buffer once, for the largest batch the
+data can form; a batch the GPU cannot hold is refused at the start ("use a
+smaller batch size"). Model files are written under `NAME.partial` and
+renamed when complete (on the CPU too), so an interrupted run leaves no
+truncated `best.pt`.
+
+Held-out quality, GPU against CPU (`scripts/compare_gpu.py learning`:
+5,000 ChEMBL molecules, RDKit's Crippen logP as the target, 20 epochs,
+pytorch seeds 0-4; classification is logP > 3, multiclass logP in three
+bins; mean and standard deviation over the seeds):
+
+| task | setting | metric | CPU | GPU | GPU - CPU |
+|---|---|---|---|---|---|
+| regression | default | MAE | 0.315 (0.016) | 0.323 (0.006) | +0.008 (+0.6 sd) |
+| regression | dropout 0.2 | MAE | 0.347 (0.018) | 0.348 (0.008) | +0.001 (+0.0 sd) |
+| regression | batch norm | MAE | 0.155 (0.011) | 0.148 (0.011) | -0.007 (-0.7 sd) |
+| regression | dropout 0.2 | RMSE | 1.194 (0.036) | 1.160 (0.017) | -0.034 (-1.2 sd) |
+| classification | default | ROC AUC | 0.9771 (0.0006) | 0.9773 (0.0011) | +0.0003 (+0.4 sd) |
+| classification | dropout 0.2 | ROC AUC | 0.9760 (0.0015) | 0.9762 (0.0017) | +0.0001 (+0.1 sd) |
+| classification | batch norm | ROC AUC | 0.9892 (0.0007) | 0.9892 (0.0007) | -0.0000 (-0.0 sd) |
+| multiclass | default | MCC | 0.840 (0.013) | 0.843 (0.013) | +0.003 (+0.3 sd) |
+| multiclass | dropout 0.2 | MCC | 0.830 (0.007) | 0.838 (0.008) | +0.008 (+1.1 sd) |
+| multiclass | batch norm | MCC | 0.879 (0.014) | 0.870 (0.009) | -0.010 (-0.9 sd) |
+
+(sd: the pooled seed-to-seed standard deviation; the standard error of a
+difference of two 5-seed means is 0.63 sd. The script prints every metric:
+RMSE and R2, PR AUC and accuracy too; none differs by more than 1.2 sd.)
+
+### When to use the GPU
+
+On an M4 (10-core GPU, the same memory as the CPU) the GPU trains 1.5 to
+1.8 times faster than the CPU with all its threads, for every model size
+measured, and predicts 1.1 to 1.3 times faster with 300-wide models and
+1.75 times faster with 2048-wide ones (tables under "Speed"). The CPU's
+matrix products already run on the M4's matrix unit (SME) at 1.2 to 1.8
+TFLOP/s; the GPU's reach 2 to 3 TFLOP/s in float32, and the rest of a step
+is bound by memory bandwidth, which the two share. So:
+
+- use `--accelerator mps` for training (any size) and for prediction with
+  wide models;
+- use the CPU when you need results that are the same bytes on every
+  machine and for every thread count, or when the GPU is busy with other
+  work;
+- for very small jobs it makes no difference: opening the GPU and compiling
+  the shaders adds about 0.03 s once Metal has cached the compiled shaders
+  (a 100-molecule prediction: 0.02 s on the CPU, 0.04 s on the GPU; 300
+  molecules, 3 epochs of training: 0.13 s on both).
+
+Larger Apple GPUs (Pro, Max) have more cores and more memory bandwidth
+than the M4 used here; they have not been measured.
+
 ## Speed
 
 Apple M4 (10 cores: 4 performance, 6 efficiency). zchemprop's matrix
@@ -376,6 +486,45 @@ An earlier version of the thread team, which ended each parallel step only
 when every worker had checked in, took 8.2 s for two runs at once and
 9.6 s beside four busy loops with the default threads (single timings).
 
+### GPU against CPU
+
+Whole commands, the same command with and without `--accelerator mps`; the
+CPU with all 10 threads (the default); median of three runs (two for the
+largest), range in parentheses; `uv run scripts/bench_gpu.py`. Training on
+ChEMBL molecules with RDKit's logP, batch 64 unless given, seed 0; the d_h
+2048 models have depth 6 (the size of foundation models) and random
+initial weights. Prediction with chemprop's bundled 300-wide model and a
+random 2048-wide model of depth 6, `--skip-invalid`.
+
+| case | CPU | GPU | CPU / GPU |
+|---|---|---|---|
+| train 2,000, 5 epochs, d_h 300 (default) | 1.20 s (1.19-1.42) | 0.79 s (0.79-0.93) | 1.52x |
+| train 2,000, 5 epochs, d_h 100, FFN 100 | 0.44 s (0.44-0.44) | 0.28 s (0.28-0.29) | 1.58x |
+| train 2,000, 5 epochs, d_h 600, depth 4, FFN 2 x 600 | 4.38 s (4.37-4.51) | 2.75 s (2.74-2.77) | 1.59x |
+| train 20,000, 5 epochs, d_h 300 (default) | 11.57 s (11.51-11.64) | 6.97 s (6.96-6.97) | 1.66x |
+| train 20,000, 5 epochs, d_h 100, FFN 100 | 3.91 s (3.89-4.12) | 2.18 s (2.16-2.23) | 1.79x |
+| train 20,000, 5 epochs, d_h 600, depth 4, FFN 2 x 600 | 42.56 s (42.37-42.90) | 26.04 s (25.97-26.04) | 1.63x |
+| train 2,000, 3 epochs, d_h 2048, depth 6, batch 256 | 35.60 s (35.37-35.84) | 20.76 s (20.65-20.87) | 1.72x |
+| train 5,000, 3 epochs, d_h 2048, depth 6, batch 1024 | 85.83 s (85.81-85.86) | 55.49 s (55.01-55.96) | 1.55x |
+| predict 20,000, bundled d_h 300 | 1.10 s (0.89-1.32) | 0.95 s (0.81-1.10) | 1.15x |
+| predict 100,000, bundled d_h 300 | 4.36 s (4.33-4.40) | 3.46 s (3.41-3.51) | 1.26x |
+| predict 20,000, d_h 2048, depth 6 | 44.79 s (44.75-44.82) | 25.48 s (25.21-25.75) | 1.76x |
+| predict 100,000, d_h 2048, depth 6 | 222.39 s (222.20-222.58) | 126.90 s (125.93-127.86) | 1.75x |
+
+Where the time goes (`--profile`; `ZCHEMPROP_GPU_KERNEL_TIMES=1` gives the
+GPU time per kernel). Default model, 20,000 molecules: on the CPU a step
+takes about 8.6 ms, of which the matrix products are 62% (the backward
+pass's 43%) and the element-wise and gather passes 28%; batching is 1.5%
+and featurization 1.4% of the run. On the GPU a step takes about 5 ms:
+products 63%, the fused activation passes 14%, gathers and message
+differences 13%; the CPU builds the next batch meanwhile (0.25 ms) and
+waits for the GPU the rest of the time. With d_h 2048 the products are 90%
+of the GPU's time, at about 3 TFLOP/s (Metal Performance Shaders' own
+product reaches about the same on these shapes, `zig build bench-gpu`).
+For prediction with the 300-wide model the GPU's products run at about 1.5
+TFLOP/s and the gathers are bound by memory bandwidth; the CPU featurizes
+the next 16,384 molecules while the GPU runs the current ones.
+
 ## Verification
 
 The test oracle is chemprop installed from a local checkout through uv
@@ -396,6 +545,14 @@ uv run scripts/compare_training.py          # every case; "all checks passed"
 uv run scripts/compare_learning.py --n 5000 --seeds 3 --epochs 30
 uv run scripts/bench_train.py
 uv run scripts/make_training_fixtures.py    # regenerates tests/fixtures/training*
+
+# GPU (see CLAUDE.md for what each must print)
+uv run scripts/compare_gpu.py inference ../zchem/work/chembl_20k.smi --limit 5000
+uv run scripts/compare_gpu.py determinism
+uv run scripts/compare_gpu.py chemprop
+uv run scripts/compare_gpu.py learning --seeds 5 --epochs 20
+uv run scripts/bench_gpu.py
+uv run scripts/compare_exact.py BASELINE_BINARY   # the CPU track, byte for byte
 ```
 
 `compare_training.py` derives its tolerances from chemprop itself: for

@@ -6,6 +6,8 @@
 //!   executing anything
 //! - `model`: loading a chemprop model and its forward pass
 //! - `tensor`: the matrices and layer primitives
+//! - `net`, `train`: training on the CPU; `metal`, `gpu`, `gpu_train`,
+//!   `gpu_model`: training and inference on the Apple GPU
 
 pub const featurize = @import("featurize.zig");
 pub const model = @import("model.zig");
