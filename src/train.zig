@@ -936,12 +936,17 @@ test "GPU validation (evaluateGpu, eval-mode batch norm) against the CPU's evalu
         const a = settings.arch;
         const params = try arena.alloc(f32, rep.layout.total);
         net.initParams(a, rep.layout, params, 7);
-        // Batch-norm statistics away from (0, 1), as after training.
+        // Batch-norm statistics away from (0, 1), as after training, with
+        // channels of small running variance as near-constant features give
+        // (there batch norm's eps of 1e-5 matters: at a variance of 1e-6
+        // dropping it changes the channel's scale by a factor of 3.3, at
+        // 1e-3 by 0.5%).
         const mean = try arena.alloc(f32, a.d_h);
         const variance = try arena.alloc(f32, a.d_h);
-        for (mean, variance, params[rep.layout.bn_w.?..][0..a.d_h]) |*mm, *vv, *gm| {
+        const small = [_]f32{ 1e-6, 1e-5, 1e-4, 1e-3, 0.9, 1.1, 10 };
+        for (mean, variance, params[rep.layout.bn_w.?..][0..a.d_h], 0..) |*mm, *vv, *gm, j| {
             mm.* = r.float(f32) - 0.5;
-            vv.* = 0.2 + r.float(f32);
+            vv.* = small[j % small.len] * (0.9 + 0.2 * r.float(f32));
             gm.* = 0.5 + r.float(f32);
         }
         var bn: net.BnState(f32) = .{ .mean = mean, .variance = variance };
@@ -971,5 +976,50 @@ test "GPU validation (evaluateGpu, eval-mode batch norm) against the CPU's evalu
         const m_c = try metrics_mod.pooled(gpa, metric, ev_c.data(t, a));
         const m_g = try metrics_mod.pooled(gpa, metric, ev_g.data(t, a));
         try testing.expect(@abs(m_g - m_c) <= 1e-5 * @max(1, @abs(m_c)));
+
+        // The same weights and statistics written as a model file and read
+        // back (`model.load` folds the running statistics, with eps, into a
+        // scale and a shift): `model.predict` on the CPU and `gpu_model` on
+        // the GPU against the training net's evaluation above (which applies
+        // the statistics unfolded). The folding rounds differently from the
+        // unfolded formula: a few ulps, so the same 1e-5 bound.
+        const file = try rep.writeModel(params, mean, variance, 1);
+        var mdiag: model_mod.Diagnostic = .{};
+        var m = try model_mod.load(gpa, file, .{}, &mdiag);
+        defer m.deinit();
+        const width = m.outputSize();
+        const want = try arena.alloc(f64, rows.len * width);
+        for (want, ev_c.preds, 0..) |*w_, p, i| {
+            // Regression: the model file unscales its outputs.
+            w_.* = if (rep.scaler) |sc| p * sc.scale[i % t] + sc.mean[i % t] else p;
+        }
+        const cpu = try arena.alloc(f32, rows.len * width);
+        {
+            var ws: model_mod.Workspace = .{};
+            defer ws.deinit(gpa);
+            var bg = featurize.BatchGraph.init(m.d_v, m.d_e);
+            defer bg.deinit(gpa);
+            var lo: usize = 0;
+            while (lo < rows.len) : (lo += 5) {
+                const hi = @min(lo + 5, rows.len);
+                bg.clear();
+                for (rows[lo..hi]) |row| try bg.append(gpa, &graphs[row]);
+                try model_mod.predict(&m, gpa, &ws, &bg, cpu[lo * width .. hi * width]);
+            }
+        }
+        const opt_graphs = try arena.alloc(?featurize.MolGraph, rows.len);
+        for (opt_graphs, rows) |*g, row| g.* = graphs[row];
+        const on_gpu = try arena.alloc(f32, rows.len * width);
+        {
+            var gm = try gpu_model.Model.init(ctx, gpa, &m);
+            defer gm.deinit();
+            var runner = gpu_model.Runner.init(ctx, gpa, m.d_v, m.d_e);
+            defer runner.deinit();
+            try runner.run(&gm, opt_graphs, 5, null, width, on_gpu);
+        }
+        for (want, cpu, on_gpu) |w_, c, g| {
+            try testing.expect(@abs(c - w_) <= 1e-6 + 1e-5 * @abs(w_));
+            try testing.expect(@abs(g - w_) <= 1e-6 + 1e-5 * @abs(w_));
+        }
     }
 }
