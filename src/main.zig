@@ -360,6 +360,15 @@ pub fn freeGraphs(gpa: Allocator, f: Featurized) void {
     for (f.graphs) |*g| if (g.*) |*gg| gg.deinit(gpa);
 }
 
+/// `freeGraphs` and the tables themselves, for a chunk featurized with
+/// `gpa` as its table allocator (so that a long input does not keep every
+/// chunk's tables until the end).
+pub fn freeChunk(gpa: Allocator, f: Featurized) void {
+    freeGraphs(gpa, f);
+    gpa.free(f.graphs);
+    gpa.free(f.errors);
+}
+
 // --- models --------------------------------------------------------------------
 
 fn loadModels(cli: *Cli, o: *const Options) ![]Model {
@@ -528,8 +537,8 @@ fn runModels(cli: *Cli, o: *Options) !u8 {
         const end = @min(n, start + chunk);
         const t0 = Io.Clock.Timestamp.now(io, .awake);
         const tp = zp.profile.start(prof);
-        const f = try featurizeAll(gpa, &pool, smiles[start..end], m0.atom_mode, o.mol, arena);
-        defer freeGraphs(gpa, f);
+        const f = try featurizeAll(gpa, &pool, smiles[start..end], m0.atom_mode, o.mol, gpa);
+        defer freeChunk(gpa, f);
         t_feat += secondsSince(io, t0);
         zp.profile.stop(prof, .featurize, tp);
         for (f.errors, start..) |e, i| {
@@ -593,19 +602,18 @@ const FeatJob = struct {
 fn runModelsGpu(cli: *Cli, o: *const Options, pool: *zchem.parallel.Pool, runner: *zp.gpu_model.Runner, gmodels: []zp.gpu_model.Model, smiles: []const []const u8, values: []const []f32, widths: []const usize, prof: ?*zp.profile.Profile, n_skipped: *usize) !struct { feat: f64, net: f64 } {
     const gpa = cli.init.gpa;
     const io = cli.init.io;
-    const arena = cli.init.arena.allocator();
     const n = smiles.len;
     const chunk = 16384;
     const mode = gmodels[0].m.atom_mode;
     var t_feat: f64 = 0;
     var t_net: f64 = 0;
-    var job: FeatJob = .{ .gpa = gpa, .pool = pool, .smiles = smiles[0..@min(n, chunk)], .mode = mode, .mol = o.mol, .arena = arena, .io = io };
+    var job: FeatJob = .{ .gpa = gpa, .pool = pool, .smiles = smiles[0..@min(n, chunk)], .mode = mode, .mol = o.mol, .arena = gpa, .io = io };
     const tp = zp.profile.start(prof);
     job.run();
     zp.profile.stop(prof, .featurize, tp);
     t_feat += job.seconds;
     var cur: ?Featurized = try job.result;
-    defer if (cur) |f| freeGraphs(gpa, f);
+    defer if (cur) |f| freeChunk(gpa, f);
     var start: usize = 0;
     while (start < n) : (start += chunk) {
         const end = @min(n, start + chunk);
@@ -621,7 +629,7 @@ fn runModelsGpu(cli: *Cli, o: *const Options, pool: *zchem.parallel.Pool, runner
         // The next chunk's featurization, on a helper thread.
         var helper: ?std.Thread = null;
         if (end < n) {
-            job = .{ .gpa = gpa, .pool = pool, .smiles = smiles[end..@min(n, end + chunk)], .mode = mode, .mol = o.mol, .arena = arena, .io = io };
+            job = .{ .gpa = gpa, .pool = pool, .smiles = smiles[end..@min(n, end + chunk)], .mode = mode, .mol = o.mol, .arena = gpa, .io = io };
             helper = std.Thread.spawn(.{}, FeatJob.run, .{&job}) catch null;
             if (helper == null) job.run();
         }
@@ -637,11 +645,11 @@ fn runModelsGpu(cli: *Cli, o: *const Options, pool: *zchem.parallel.Pool, runner
         t_net += secondsSince(io, t1);
         if (helper) |h| h.join();
         if (net_err) |err| {
-            if (end < n) if (job.result) |nf| freeGraphs(gpa, nf) else |_| {};
+            if (end < n) if (job.result) |nf| freeChunk(gpa, nf) else |_| {};
             if (err == error.OutOfMemory) return err;
             return cli.fail("--accelerator mps: {s} ({t})", .{ runner.ctx.diag.message(), err });
         }
-        freeGraphs(gpa, f);
+        freeChunk(gpa, f);
         cur = null;
         if (end < n) {
             t_feat += job.seconds;
@@ -904,7 +912,6 @@ fn writeFingerprints(cli: *Cli, o: *const Options, values: []const []f32, widths
 /// `rev_edge_index`; or the line number, `err` and the message.
 fn runFeaturize(cli: *Cli, o: *Options) !u8 {
     const gpa = cli.init.gpa;
-    const arena = cli.init.arena.allocator();
     const mode = o.atom_mode orelse .v2;
     const smiles = try readSmilesLines(cli, o.input.?);
     var pool = try zchem.parallel.Pool.init(gpa, cli.init.io, o.threads);
@@ -917,8 +924,8 @@ fn runFeaturize(cli: *Cli, o: *Options) !u8 {
     var start: usize = 0;
     while (start < smiles.len) : (start += chunk) {
         const end = @min(smiles.len, start + chunk);
-        const f = try featurizeAll(gpa, &pool, smiles[start..end], mode, o.mol, arena);
-        defer freeGraphs(gpa, f);
+        const f = try featurizeAll(gpa, &pool, smiles[start..end], mode, o.mol, gpa);
+        defer freeChunk(gpa, f);
         for (f.graphs, f.errors, start..) |g, e, i| {
             if (g) |gg| {
                 try w.print("{d}\tok\t{d}\t{d}\t", .{ i, gg.n_atoms, gg.n_edges });
