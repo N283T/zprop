@@ -804,8 +804,7 @@ fn writeSmilesSplits(cli: *Cli, dir: []const u8, o: *const Options, tbl: *const 
 
 fn writeTrace(cli: *Cli, dir: []const u8, tr: *const train.Trace) !void {
     const arena = cli.init.arena.allocator();
-    Io.Dir.cwd().writeFile(cli.init.io, .{ .sub_path = try std.fs.path.join(arena, &.{ dir, "init.pt" }), .data = tr.init_file }) catch |err|
-        return cli.fail("cannot write '{s}/init.pt': {t}", .{ dir, err });
+    try main.writeFileAtomic(cli, try std.fs.path.join(arena, &.{ dir, "init.pt" }), tr.init_file);
     var out: main.OutputFile = .{};
     try out.create(cli, try std.fs.path.join(arena, &.{ dir, "trace.json" }));
     const w = &out.writer.interface;
@@ -1021,8 +1020,7 @@ pub fn run(cli: *Cli, args: []const [:0]const u8) !u8 {
             t_train += main.secondsSince(io, t0);
             const t_write = zp.profile.start(prof);
             defer zp.profile.stop(prof, .write_output, t_write);
-            Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(arena, "{s}/best.pt", .{model_dir}), .data = res.file }) catch |err|
-                return cli.fail("cannot write '{s}/best.pt': {t}", .{ model_dir, err });
+            try main.writeFileAtomic(cli, try std.fmt.allocPrint(arena, "{s}/best.pt", .{model_dir}), res.file);
             try writeMetricsCsv(cli, model_dir, metrics, &res);
             if (res.trace) |tr| try writeTrace(cli, model_dir, tr);
             if (s.@"test".len > 0) {

@@ -337,7 +337,8 @@ pub const Trainer = struct {
         var widest_ffn: usize = dh;
         for (a.ffn_hidden) |w| widest_ffn = @max(widest_ffn, w);
         widest_ffn = @max(widest_ffn, a.nOut());
-        const per_edge = (a.d_v + a.d_e) + dh * (2 + 4 * a.depth + 4);
+        const per_depth_bufs: usize = 2 + @as(usize, @intFromBool(a.undirected)) + @as(usize, @intFromBool(a.dropout > 0)) + @as(usize, @intFromBool(a.activation != .relu));
+        const per_edge = (a.d_v + a.d_e) + dh * (6 + per_depth_bufs * a.depth);
         const per_atom = (a.d_v + dh) + dh * 6;
         const per_mol = widest_ffn * (4 + 3 * (a.ffn_hidden.len + 1)) + a.n_tasks * 4;
         const total_bytes = 4 * (ne * per_edge + na * per_atom + nm * per_mol + 4 * layout.total);
@@ -408,7 +409,15 @@ pub const Trainer = struct {
         const drop = a.dropout > 0;
         self.h_in = try per_depth(ctx, &made, gpa, a.depth, ne * dh, a.undirected);
         self.msg = try per_depth(ctx, &made, gpa, a.depth, ne * dh, true);
-        self.z = try per_depth(ctx, &made, gpa, a.depth, ne * dh, true);
+        // ReLU's backward pass does not read z (see `forward`): one buffer
+        // serves every depth.
+        if (a.activation == .relu) {
+            self.z = try gpa.alloc(Buffer, a.depth);
+            const shared = try mk(ctx, &made, gpa, f32, ne * dh);
+            @memset(self.z, shared);
+        } else {
+            self.z = try per_depth(ctx, &made, gpa, a.depth, ne * dh, true);
+        }
         self.h = try per_depth(ctx, &made, gpa, a.depth, ne * dh, true);
         self.drop_h = try per_depth(ctx, &made, gpa, a.depth, ne * dh, drop);
         self.s_atoms = try mk(ctx, &made, gpa, f32, na * dh);
@@ -451,8 +460,11 @@ pub const Trainer = struct {
             if (F == Buffer) @field(self, f).deinit();
             if (F == ?Buffer) if (@field(self, f)) |b| b.deinit();
             if (F == []Buffer) {
-                for (@field(self, f)) |b| b.deinit();
-                self.gpa.free(@field(self, f));
+                const list = @field(self, f);
+                // z: one shared buffer with ReLU.
+                const n = if (comptime std.mem.eql(u8, f, "z")) (if (self.arch.activation == .relu) @min(list.len, 1) else list.len) else list.len;
+                for (list[0..n]) |b| b.deinit();
+                self.gpa.free(list);
             }
         }
         for (&self.inputs) |*in| in.deinit();

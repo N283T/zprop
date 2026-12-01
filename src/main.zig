@@ -590,21 +590,40 @@ fn withStemSuffix(arena: Allocator, path: []const u8, insert: []const u8) ![]con
     return std.fmt.allocPrint(arena, "{s}{s}", .{ path, insert });
 }
 
+/// An output file written under `PATH.partial` and renamed to `PATH` once
+/// complete, so that an interrupted run never leaves a truncated file under
+/// the final name.
 pub const OutputFile = struct {
     file: Io.File = undefined,
     buf: [64 * 1024]u8 = undefined,
     writer: Io.File.Writer = undefined,
+    path: []const u8 = "",
+    tmp: []const u8 = "",
 
     pub fn create(self: *OutputFile, cli: *Cli, path: []const u8) !void {
-        self.file = Io.Dir.cwd().createFile(cli.init.io, path, .{}) catch |err| return cli.fail("cannot create '{s}': {t}", .{ path, err });
+        const arena = cli.init.arena.allocator();
+        self.path = path;
+        self.tmp = try std.fmt.allocPrint(arena, "{s}.partial", .{path});
+        self.file = Io.Dir.cwd().createFile(cli.init.io, self.tmp, .{}) catch |err| return cli.fail("cannot create '{s}': {t}", .{ self.tmp, err });
         self.writer = .init(self.file, cli.init.io, &self.buf);
     }
 
     pub fn finish(self: *OutputFile, cli: *Cli) !void {
         try self.writer.interface.flush();
         self.file.close(cli.init.io);
+        const cwd = Io.Dir.cwd();
+        cwd.rename(self.tmp, cwd, self.path, cli.init.io) catch |err| return cli.fail("cannot rename '{s}' to '{s}': {t}", .{ self.tmp, self.path, err });
     }
 };
+
+/// `data` written to `PATH.partial`, then renamed to `path`.
+pub fn writeFileAtomic(cli: *Cli, path: []const u8, data: []const u8) !void {
+    const io = cli.init.io;
+    const tmp = try std.fmt.allocPrint(cli.init.arena.allocator(), "{s}.partial", .{path});
+    const cwd = Io.Dir.cwd();
+    cwd.writeFile(io, .{ .sub_path = tmp, .data = data }) catch |err| return cli.fail("cannot write '{s}': {t}", .{ tmp, err });
+    cwd.rename(tmp, cwd, path, io) catch |err| return cli.fail("cannot rename '{s}' to '{s}': {t}", .{ tmp, path, err });
+}
 
 /// The column names of the predictions: the model's `output_columns`, or
 /// `pred_0`, `pred_1`, ...

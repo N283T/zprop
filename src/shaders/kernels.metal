@@ -8,6 +8,9 @@
 #include <metal_stdlib>
 using namespace metal;
 
+// The CPU code does not fuse a multiply and an add; neither does this file.
+#pragma METAL fp contract(off)
+
 // --- small helpers -------------------------------------------------------
 
 struct N1 { uint n; float value; };

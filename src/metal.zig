@@ -163,6 +163,29 @@ fn errorText(err: ?Id) []const u8 {
     return nsText(send(fn (Id, Sel) callconv(.c) ?Id)(e, sel("localizedDescription")));
 }
 
+/// Resident memory of this process in bytes (macOS `MACH_TASK_BASIC_INFO`;
+/// 0 elsewhere or on failure). For the memory checks of long runs.
+pub fn residentBytes() u64 {
+    if (comptime builtin.os.tag != .macos) return 0;
+    const Info = extern struct {
+        virtual_size: u64,
+        resident_size: u64,
+        resident_size_max: u64,
+        user_time: [2]i32,
+        system_time: [2]i32,
+        policy: i32,
+        suspend_count: i32,
+    };
+    const S = struct {
+        extern "c" var mach_task_self_: u32;
+        extern "c" fn task_info(task: u32, flavor: i32, out: *anyopaque, count: *u32) c_int;
+    };
+    var info: Info = undefined;
+    var count: u32 = @sizeOf(Info) / 4;
+    if (S.task_info(S.mach_task_self_, 20, &info, &count) != 0) return 0;
+    return info.resident_size;
+}
+
 pub const AutoreleasePool = struct {
     token: ?*anyopaque,
 

@@ -81,6 +81,9 @@ pub const Context = struct {
     gpu_seconds: f64 = 0,
     committed: u64 = 0,
     dispatches: u64 = 0,
+    /// Floating-point operations of the products encoded into the current
+    /// command buffer; past `split_flops` the work goes on in a new one.
+    flops: f64 = 0,
     kernel_times: ?[]f64 = null,
     kernel_counts: ?[]u64 = null,
 
@@ -172,6 +175,22 @@ pub const Context = struct {
         const cb = try self.dev.commandBuffer(&self.diag);
         self.enc = try cb.encoder(&self.diag);
         self.cb = cb;
+        self.flops = 0;
+    }
+
+    /// Products per command buffer: about 35 ms of an M4's GPU. A long
+    /// command buffer risks the system's GPU watchdog (and holds the GPU
+    /// from the display); splitting costs one commit per 35 ms and changes
+    /// nothing else (command buffers run in commit order).
+    pub const split_flops: f64 = 1e11;
+
+    /// Commits the current command buffer and begins the next one when it
+    /// holds `split_flops` of work. Only between dispatches (every dispatch
+    /// sets all of its arguments itself).
+    pub fn maybeSplit(self: *Context) metal.Error!void {
+        if (self.flops < split_flops) return;
+        try self.commit();
+        try self.begin();
     }
 
     pub fn encoder(self: *Context) metal.Encoder {
@@ -390,6 +409,8 @@ pub const Context = struct {
             e2.dispatchThreads(.{ .width = N, .height = M }, .{ .width = 32, .height = 8 });
             self.dispatched(.gemm_reduce);
         }
+        self.flops += 2 * @as(f64, @floatFromInt(M)) * @as(f64, @floatFromInt(N)) * @as(f64, @floatFromInt(K));
+        try self.maybeSplit();
     }
 
     fn splitWorkspace(self: *Context, n: usize) metal.Error!Buffer {

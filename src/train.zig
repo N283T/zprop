@@ -445,6 +445,9 @@ pub const Replicate = struct {
             try gt.?.reserveEval(self.sets.val.len);
         }
 
+        // `ZCHEMPROP_MEMLOG`: memory after every epoch (the checks of long
+        // runs).
+        const memlog = std.c.getenv("ZCHEMPROP_MEMLOG") != null;
         var trace: ?*Trace = null;
         if (env.trace) {
             trace = try arena.create(Trace);
@@ -577,6 +580,10 @@ pub const Replicate = struct {
                 best_bn_batches = bn.batches;
             }
             if (!env.quiet) try self.logEpoch(j, row);
+            if (memlog) {
+                const gpu_bytes: usize = if (env.gpu) |ctx| ctx.dev.allocatedBytes() else 0;
+                env.log.print("zchemprop: memory after epoch {d}: GPU allocated {d:.1} MB, process resident {d:.1} MB\n", .{ epoch, @as(f64, @floatFromInt(gpu_bytes)) / 1048576, @as(f64, @floatFromInt(@import("metal.zig").residentBytes())) / 1048576 }) catch {};
+            }
             // Early stopping (a non-finite value stops at once).
             const raw: f32 = @floatCast(monitored);
             if (!std.math.isFinite(raw)) {
