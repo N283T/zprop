@@ -683,39 +683,43 @@ fn withStemSuffix(arena: Allocator, path: []const u8, insert: []const u8) ![]con
     return std.fmt.allocPrint(arena, "{s}{s}", .{ path, insert });
 }
 
-/// An output file written under `PATH.partial` and renamed to `PATH` once
-/// complete, so that an interrupted run never leaves a truncated file under
-/// the final name.
+/// An output file (`outfile.OutFile`): a regular file is replaced only when
+/// complete (a temporary file in its directory, renamed), so that an
+/// interrupted or failed run never leaves a truncated file under the final
+/// name; devices, FIFOs and the like are written directly. Every `create`
+/// is followed by `errdefer out.abort()` and ends in `finish`.
 pub const OutputFile = struct {
-    file: Io.File = undefined,
+    of: ?zp.outfile.OutFile = null,
     buf: [64 * 1024]u8 = undefined,
     writer: Io.File.Writer = undefined,
-    path: []const u8 = "",
-    tmp: []const u8 = "",
 
     pub fn create(self: *OutputFile, cli: *Cli, path: []const u8) !void {
-        const arena = cli.init.arena.allocator();
-        self.path = path;
-        self.tmp = try std.fmt.allocPrint(arena, "{s}.partial", .{path});
-        self.file = Io.Dir.cwd().createFile(cli.init.io, self.tmp, .{}) catch |err| return cli.fail("cannot create '{s}': {t}", .{ self.tmp, err });
-        self.writer = .init(self.file, cli.init.io, &self.buf);
+        self.of = zp.outfile.OutFile.create(cli.init.gpa, cli.init.io, path) catch |err| return cli.fail("cannot create '{s}': {t}", .{ path, err });
+        self.writer = .init(self.of.?.file, cli.init.io, &self.buf);
     }
 
     pub fn finish(self: *OutputFile, cli: *Cli) !void {
-        try self.writer.interface.flush();
-        self.file.close(cli.init.io);
-        const cwd = Io.Dir.cwd();
-        cwd.rename(self.tmp, cwd, self.path, cli.init.io) catch |err| return cli.fail("cannot rename '{s}' to '{s}': {t}", .{ self.tmp, self.path, err });
+        var of = self.of orelse return;
+        self.writer.interface.flush() catch |err| {
+            self.abort();
+            return err;
+        };
+        self.of = null;
+        of.commit() catch |err| return cli.fail("cannot write '{s}': {t}", .{ of.path, err });
+    }
+
+    /// After a failure: the temporary file deleted, the final path left as
+    /// it was. Nothing after `finish`.
+    pub fn abort(self: *OutputFile) void {
+        var of = self.of orelse return;
+        self.of = null;
+        of.abort();
     }
 };
 
-/// `data` written to `PATH.partial`, then renamed to `path`.
+/// `data` written to `path` as an `OutputFile` writes.
 pub fn writeFileAtomic(cli: *Cli, path: []const u8, data: []const u8) !void {
-    const io = cli.init.io;
-    const tmp = try std.fmt.allocPrint(cli.init.arena.allocator(), "{s}.partial", .{path});
-    const cwd = Io.Dir.cwd();
-    cwd.writeFile(io, .{ .sub_path = tmp, .data = data }) catch |err| return cli.fail("cannot write '{s}': {t}", .{ tmp, err });
-    cwd.rename(tmp, cwd, path, io) catch |err| return cli.fail("cannot rename '{s}' to '{s}': {t}", .{ tmp, path, err });
+    zp.outfile.writeAll(cli.init.gpa, cli.init.io, path, data) catch |err| return cli.fail("cannot write '{s}': {t}", .{ path, err });
 }
 
 /// The column names of the predictions: the model's `output_columns`, or
@@ -853,6 +857,7 @@ fn writePredictions(cli: *Cli, o: *const Options, input: *const Input, models: [
 fn writePredictionFile(cli: *Cli, o: *const Options, input: *const Input, m: *const Model, path: []const u8, sets: []const []const f32, names: []const []const u8, suffixes: []const []const u8) !void {
     var out: OutputFile = .{};
     try out.create(cli, path);
+    errdefer out.abort();
     const w = &out.writer.interface;
     const width = m.outputSize();
     var n_cols: usize = 0;
@@ -886,6 +891,7 @@ fn writeFingerprints(cli: *Cli, o: *const Options, values: []const []f32, widths
         const path = try withStemSuffix(arena, base, try std.fmt.allocPrint(arena, "_{d}", .{mi}));
         var out: OutputFile = .{};
         try out.create(cli, path);
+        errdefer out.abort();
         const w = &out.writer.interface;
         for (0..wd) |c| {
             if (c > 0) try w.writeByte(',');
@@ -919,6 +925,7 @@ fn runFeaturize(cli: *Cli, o: *Options) !u8 {
     var out: OutputFile = .{};
     const to_file = o.output != null;
     if (to_file) try out.create(cli, o.output.?);
+    errdefer out.abort();
     const w = if (to_file) &out.writer.interface else cli.stdout;
     const chunk = 8192;
     var start: usize = 0;

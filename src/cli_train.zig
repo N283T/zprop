@@ -697,6 +697,7 @@ fn readSplitsFile(cli: *Cli, o: *Options, path: []const u8, n: usize) ![]Replica
 fn writeSplitsJson(cli: *Cli, dir: []const u8, sets: []const ReplicateSets) !void {
     var out: main.OutputFile = .{};
     try out.create(cli, try std.fs.path.join(cli.init.arena.allocator(), &.{ dir, "splits.json" }));
+    errdefer out.abort();
     const w = &out.writer.interface;
     try w.writeByte('[');
     for (sets, 0..) |s, r| {
@@ -720,6 +721,7 @@ fn writeSplitsJson(cli: *Cli, dir: []const u8, sets: []const ReplicateSets) !voi
 fn writeConfig(cli: *Cli, dir: []const u8, o: *const Options, seed: u64, seed_drawn: bool, tbl: *const Table) !void {
     var out: main.OutputFile = .{};
     try out.create(cli, try std.fs.path.join(cli.init.arena.allocator(), &.{ dir, "config.toml" }));
+    errdefer out.abort();
     const w = &out.writer.interface;
     try w.print("# zchemprop train\ndata-path = [\"{s}\"]\n", .{o.data_path.?});
     try w.print("smiles-columns = [\"{s}\"]\ntarget-columns = [", .{tbl.smiles_name});
@@ -761,6 +763,7 @@ fn writeConfig(cli: *Cli, dir: []const u8, o: *const Options, seed: u64, seed_dr
 fn writeMetricsCsv(cli: *Cli, dir: []const u8, metrics: []const Metric, res: *const train.ModelResult) !void {
     var out: main.OutputFile = .{};
     try out.create(cli, try std.fs.path.join(cli.init.arena.allocator(), &.{ dir, "metrics.csv" }));
+    errdefer out.abort();
     const w = &out.writer.interface;
     try w.writeAll("epoch,step,train_loss_epoch,val_loss");
     for (metrics) |m| try w.print(",val/{s}", .{m.name()});
@@ -791,6 +794,7 @@ fn writeSmilesSplits(cli: *Cli, dir: []const u8, o: *const Options, tbl: *const 
         if (k > 0 and rows.len == 0) continue;
         var out: main.OutputFile = .{};
         try out.create(cli, try std.fmt.allocPrint(arena, "{s}/{s}_smiles.csv", .{ dir, name }));
+        errdefer out.abort();
         const w = &out.writer.interface;
         try csv.writeField(w, o.smiles_column orelse "0");
         try w.writeByte('\n');
@@ -807,6 +811,7 @@ fn writeTrace(cli: *Cli, dir: []const u8, tr: *const train.Trace) !void {
     try main.writeFileAtomic(cli, try std.fs.path.join(arena, &.{ dir, "init.pt" }), tr.init_file);
     var out: main.OutputFile = .{};
     try out.create(cli, try std.fs.path.join(arena, &.{ dir, "trace.json" }));
+    errdefer out.abort();
     const w = &out.writer.interface;
     try w.writeAll("{\"orders\": [");
     for (tr.orders.items, 0..) |o, e| {
@@ -836,6 +841,7 @@ fn writeNum(w: *Io.Writer, x: f64) !void {
 fn writeTestPredictions(cli: *Cli, dir: []const u8, o: *const Options, tbl: *const Table, rows: []const u32, preds: []const f32) !void {
     var out: main.OutputFile = .{};
     try out.create(cli, try std.fs.path.join(cli.init.arena.allocator(), &.{ dir, "test_predictions.csv" }));
+    errdefer out.abort();
     const w = &out.writer.interface;
     try csv.writeField(w, tbl.smiles_name);
     for (tbl.target_names) |n| {
