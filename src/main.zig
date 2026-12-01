@@ -332,6 +332,7 @@ const Featurized = struct {
 
 pub fn featurizeAll(gpa: Allocator, pool: *zchem.parallel.Pool, smiles: []const []const u8, mode: AtomMode, mol_opts: featurize.MolOptions, arena: Allocator) !Featurized {
     const graphs = try arena.alloc(?MolGraph, smiles.len);
+    errdefer arena.free(graphs);
     const errors = try arena.alloc(?[]const u8, smiles.len);
     const Ctx = struct {
         gpa: Allocator,

@@ -138,6 +138,10 @@ pub const Context = struct {
     flops: f64 = 0,
     kernel_times: ?[]f64 = null,
     timed_kernel: ?Kernel = null,
+    /// A failure while encoding (kernel-time mode commits inside
+    /// dispatches, which return nothing): encoding stops (every dispatch
+    /// is then a no-op) and the next `commit` returns it.
+    failed: ?metal.Error = null,
     kernel_counts: ?[]u64 = null,
 
     const n_kernels = std.enums.values(Kernel).len;
@@ -243,8 +247,6 @@ pub const Context = struct {
 
     pub fn begin(self: *Context) metal.Error!void {
         std.debug.assert(self.cb == null);
-        const t0 = profile.start(self.prof);
-        defer profile.stop(self.prof, .gpu_encode, t0);
         self.pool = metal.AutoreleasePool.push();
         errdefer {
             self.pool.?.pop();
@@ -278,8 +280,13 @@ pub const Context = struct {
     /// Ends the encoding and commits; the command buffer stays in
     /// `inflight` (retained) until waited for.
     pub fn commit(self: *Context) metal.Error!void {
-        const t0 = profile.start(self.prof);
-        defer profile.stop(self.prof, .gpu_encode, t0);
+        // A failure recorded while encoding (`dispatched`): the work since
+        // is dropped and the failure reported here.
+        if (self.failed) |err| {
+            self.failed = null;
+            self.abandon();
+            return err;
+        }
         const cb = self.cb.?;
         self.enc.?.end();
         self.enc = null;
@@ -359,7 +366,7 @@ pub const Context = struct {
     /// One thread per element of `n` (1D grid).
     pub fn dispatch1(self: *Context, k: Kernel, n: usize) void {
         if (n == 0) return;
-        const e = self.enc.?;
+        const e = self.enc orelse return;
         const p = self.pipeline(k);
         e.setPipeline(p);
         e.dispatchThreads(.{ .width = n }, .{ .width = @min(256, p.max_threads) });
@@ -370,9 +377,18 @@ pub const Context = struct {
     pub fn dispatch2(self: *Context, k: Kernel, w: usize, h: usize, tw: usize, th: usize) void {
         if (w == 0 or h == 0) return;
         std.debug.assert(tw * th <= threadsOf(k));
-        const e = self.enc.?;
+        const e = self.enc orelse return;
         e.setPipeline(self.pipeline(k));
         e.dispatchThreads(.{ .width = w, .height = h }, .{ .width = tw, .height = th });
+        self.dispatched(k);
+    }
+
+    /// `groups` threadgroups of `tw x th` threads.
+    pub fn dispatchGroups2(self: *Context, k: Kernel, groups: metal.Size, tw: usize, th: usize) void {
+        std.debug.assert(tw * th <= threadsOf(k));
+        const e = self.enc orelse return;
+        e.setPipeline(self.pipeline(k));
+        e.dispatchGroups(groups, .{ .width = tw, .height = th });
         self.dispatched(k);
     }
 
@@ -380,7 +396,7 @@ pub const Context = struct {
     pub fn dispatchGroups(self: *Context, k: Kernel, groups: metal.Size, threads: usize) void {
         std.debug.assert(threads <= threadsOf(k));
         if (groups.width == 0 or groups.height == 0 or groups.depth == 0) return;
-        const e = self.enc.?;
+        const e = self.enc orelse return;
         e.setPipeline(self.pipeline(k));
         e.dispatchGroups(groups, .{ .width = threads });
         self.dispatched(k);
@@ -393,11 +409,16 @@ pub const Context = struct {
     /// retired.
     pub fn dispatched(self: *Context, k: Kernel) void {
         self.dispatches += 1;
-        if (self.kernel_times == null) return;
+        if (self.kernel_times == null or self.failed != null) return;
         self.timed_kernel = k;
-        self.commit() catch {};
-        self.timed_kernel = null;
-        self.begin() catch {};
+        defer self.timed_kernel = null;
+        self.commit() catch |err| {
+            self.failed = err;
+            return;
+        };
+        self.begin() catch |err| {
+            self.failed = err;
+        };
     }
 
     pub fn reportKernelTimes(self: *const Context, w: *std.Io.Writer) !void {
@@ -412,11 +433,13 @@ pub const Context = struct {
     }
 
     pub fn setBuf(self: *Context, b: Buffer, offset_bytes: usize, index: usize) void {
-        self.enc.?.setBuffer(b, offset_bytes, index);
+        const e = self.enc orelse return;
+        e.setBuffer(b, offset_bytes, index);
     }
 
     pub fn setVal(self: *Context, v: anytype, index: usize) void {
-        self.enc.?.setBytes(std.mem.asBytes(&v), index);
+        const e = self.enc orelse return;
+        e.setBytes(std.mem.asBytes(&v), index);
     }
 
     // --- matrix products --------------------------------------------------
@@ -497,7 +520,7 @@ pub const Context = struct {
         var ws: Buffer = c.buf;
         if (splits > 1) ws = try self.splitWorkspace(splits * M * N);
         const kernel: Kernel = if (a.trans) (if (b.trans) Kernel.gemm_tt else .gemm_tn) else (if (b.trans) Kernel.gemm_nt else .gemm_nn);
-        const e = self.enc.?;
+        const e = self.enc orelse return;
         e.setPipeline(self.pipeline(kernel));
         e.setBuffer(a.buf, a.off * 4, 0);
         e.setBuffer(b.buf, b.off * 4, 1);
@@ -517,7 +540,7 @@ pub const Context = struct {
         e.dispatchGroups(.{ .width = (N + bn - 1) / bn, .height = (M + bm - 1) / bm, .depth = @max(splits, 1) }, .{ .width = 128 });
         self.dispatched(kernel);
         if (splits > 1) {
-            const e2 = self.enc.?;
+            const e2 = self.enc orelse return;
             e2.setPipeline(self.pipeline(.gemm_reduce));
             e2.setBuffer(ws, 0, 0);
             e2.setBuffer(c.buf, c.off * 4, 1);
@@ -530,7 +553,7 @@ pub const Context = struct {
             // Split product: the activation as its own pass over C.
             var p2 = x.params;
             p2.n = @intCast(M * N);
-            const e3 = self.enc.?;
+            const e3 = self.enc orelse return;
             e3.setBuffer(x.out, 0, 0);
             e3.setBuffer(c.buf, 0, 1);
             e3.setBuffer(x.res orelse c.buf, 0, 2);

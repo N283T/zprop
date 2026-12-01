@@ -241,10 +241,7 @@ pub const Enc = struct {
         self.ctx.setBuf(out, out_off * 4, 0);
         self.ctx.setBuf(m, 0, 1);
         self.ctx.setVal(ColSum{ .rows = u(rows), .w = u(w), .accumulate = @intFromBool(accumulate) }, 2);
-        const e = self.ctx.encoder();
-        e.setPipeline(self.ctx.pipeline(.colsum));
-        e.dispatchGroups(.{ .width = (w + 31) / 32 }, .{ .width = 32, .height = 16 });
-        self.ctx.dispatched(.colsum);
+        self.ctx.dispatchGroups2(.colsum, .{ .width = (w + 31) / 32 }, 32, 16);
     }
 
     /// `out[out_index] = sum of in[0..n]` (of squares when `square`), in
@@ -278,10 +275,7 @@ pub const Enc = struct {
         self.ctx.setBuf(in, 0, 1);
         self.ctx.setVal(SumParts{ .n = u(n), .chunk = u(@max(chunk, 1)), .out_index = u(out_index), .square = square, .accumulate = @intFromBool(accumulate) }, 2);
         if (k == .sum_partials) self.ctx.setBuf(scale orelse in, 0, 3);
-        const e = self.ctx.encoder();
-        e.setPipeline(self.ctx.pipeline(k));
-        e.dispatchGroups(.{ .width = groups }, .{ .width = 256 });
-        self.ctx.dispatched(k);
+        self.ctx.dispatchGroups(k, .{ .width = groups }, 256);
     }
 };
 
