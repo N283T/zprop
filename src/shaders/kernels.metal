@@ -80,6 +80,9 @@ struct Act {
     uint has_drop;
     float rate;
     uint key_lo, key_hi;
+    // Write the pre-activation back to x (with has_res); ReLU's backward
+    // pass reads the output instead (x > 0 exactly when relu(x) > 0).
+    uint write_x;
 };
 
 inline float act_of(uint kind, float q, float x) {
@@ -133,7 +136,7 @@ kernel void act_fwd(device float *out [[buffer(0)]], device float *x [[buffer(1)
     float v = x[i];
     if (p.has_res) {
         v = res[i] + v;
-        x[i] = v;
+        if (p.write_x) x[i] = v;
     }
     float y = act_of(p.kind, slope(p, q_buf, i), v);
     if (p.has_drop) {
@@ -169,9 +172,10 @@ kernel void act_bwd(device float *d [[buffer(0)]], device const float *pre [[buf
     if (p.has_mask) g = g * mask[i];
     const float x = pre[i];
     if (p.prelu) parts[i] = !(x > 0.0f) ? x * g : 0.0f;
-    // With dropout the stored output is masked: recompute it for ELU and
-    // tanh, whose derivative uses it.
-    const float y = (p.has_mask && (p.kind == 2 || p.kind == 3)) ? act_of(p.kind, q, x) : post[i];
+    // Only ELU's and tanh's derivatives use the output; with dropout the
+    // stored output is masked, so it is recomputed.
+    float y = 0.0f;
+    if (p.kind == 2 || p.kind == 3) y = p.has_mask ? act_of(p.kind, q, x) : post[i];
     g = g * grad_of(p.kind, q, x, y);
     d[i] = g;
     if (p.has_acc) acc[i] = g + acc[i];

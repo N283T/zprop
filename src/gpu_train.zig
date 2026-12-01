@@ -99,6 +99,7 @@ pub const ActParams = extern struct {
     rate: f32,
     key_lo: u32,
     key_hi: u32,
+    write_x: u32 = 1,
 };
 
 const ActBwdParams = extern struct {
@@ -599,6 +600,9 @@ pub const Trainer = struct {
             try ctx.gemm(.of(self.z[t], 0, ne, dh), .of(self.msg[t], 0, ne, dh), self.wT(l.w_h, dh, dh), if (l.b_h != null) .bias else .zero, self.biasVec(l.b_h));
             var p = ap;
             p.has_res = 1;
+            // ReLU: the backward pass takes the sign from h, so z (h_0 +
+            // W_h m) need not be stored.
+            p.write_x = @intFromBool(a.activation != .relu);
             if (drop) p = withDrop(p, dropout.?.at(0, 1 + t));
             e.act(self.h[t], self.z[t], self.h0, if (drop) self.drop_h[t] else null, self.params, p);
             hcur = self.h[t];
@@ -798,7 +802,8 @@ pub const Trainer = struct {
         var t = a.depth;
         while (t > 1) {
             t -= 1;
-            self.actBwd(dh_cur, self.z[t], self.h[t], if (drop) self.drop_h[t] else null, self.d_h0, ne * dh, &prelu_slot);
+            const pre = if (a.activation == .relu) self.h[t] else self.z[t];
+            self.actBwd(dh_cur, pre, self.h[t], if (drop) self.drop_h[t] else null, self.d_h0, ne * dh, &prelu_slot);
             const dz = dh_cur;
             try ctx.gemm(.of(self.grad, l.w_h, dh, dh), .transposeOf(dz, 0, ne, dh), .of(self.msg[t], 0, ne, dh), .accumulate, null);
             if (l.b_h) |o| e.colsum(self.grad, o, dz, ne, dh, true);

@@ -1,23 +1,27 @@
 // Matrix products C = op(A) op(B) (+ bias | + C) on simdgroup matrices.
 //
 // Each threadgroup (4 simdgroups, 2 x 2) computes a 64 x 64 tile of C over
-// a range of k (all of k, or one split of it). Tiles of op(A) (64 x 16) and
-// op(B) (16 x 64) are staged in threadgroup memory; the next tile is read
-// into registers while the current one is multiplied. Every read of A, B
-// and C is checked against M, N and K (zero outside), every write against
-// M and N.
+// a range of k (all of k, or one split of it). Per 16 k, tiles of op(A)
+// (64 x 16) and op(B) (16 x 64) are staged in threadgroup memory (rows
+// padded by 4 floats), read from device memory as float4 where the whole
+// tile lies inside the matrices and the leading dimension allows it, else
+// element by element with bounds checks (zero outside). Results go
+// straight to C for a tile inside it, else through an 8 x 8 staging area
+// with bounds checks.
 //
 // Without a split, each element of C is one chain of fused multiply-adds
 // over k in order, starting from the bias, the old C or zero: the same
 // arithmetic as the CPU's gemm.zig (the simdgroup multiply-accumulate
-// accumulates its 8 products in order with single roundings; the tests
-// compare the two bit for bit). A split-K product sums its partial
-// products in split order (`gemm_reduce`). Either way a product gives the
-// same bits on every run.
+// adds its 8 products in k order with single roundings; the tests compare
+// the two bit for bit). A split-K product sums its partial products in
+// split order (`gemm_reduce`). Either way a product gives the same bits on
+// every run.
 //
 // The loops over fragments must be unrolled (`UNROLL`): left as loops, the
 // fragment arrays are indexed dynamically, spill to memory, and the kernel
-// runs four times slower.
+// runs four times slower. Tile sizes were chosen by measurement
+// (`zig build bench-gpu`): 128 x 64, 64 x 128, 128 x 128 and BK = 32 were
+// all slower on an M4.
 
 #include <metal_stdlib>
 using namespace metal;
@@ -34,130 +38,147 @@ struct GemmParams {
     uint splits;
 };
 
-constant constexpr uint BM = 64;
-constant constexpr uint BN = 64;
-constant constexpr uint BK = 16;
-constant constexpr uint THREADS = 128;
-constant constexpr uint A_PER = BM * BK / THREADS;
-constant constexpr uint B_PER = BK * BN / THREADS;
+template <uint BM, uint BN, uint BK, uint WM, uint WN>
+struct G {
+    enum : uint {
+        THREADS = 32 * WM * WN,
+        TM = BM / WM / 8,
+        TN = BN / WN / 8,
+        SA = BK + 4,
+        SB = BN + 4,
+        A_VEC = BM * BK / 4 / (32 * WM * WN),
+        B_VEC = BK * BN / 4 / (32 * WM * WN),
+        MEM = BM * (BK + 4) + BK * (BN + 4),
+    };
+};
 
-template <bool TA>
-inline float loadA(device const float *A, uint lda, uint M, uint kend, uint m, uint k) {
-    if (m >= M || k >= kend) return 0.0f;
-    return TA ? A[(ulong)k * lda + m] : A[(ulong)m * lda + k];
-}
 
-template <bool TB>
-inline float loadB(device const float *B, uint ldb, uint kend, uint N, uint k, uint n) {
-    if (k >= kend || n >= N) return 0.0f;
-    return TB ? B[(ulong)n * ldb + k] : B[(ulong)k * ldb + n];
-}
-
-// Element i (0 .. 1024) of a tile in the order that reads memory
-// contiguously: along k for a row-major A, along m for a transposed one
-// (and likewise for B).
-template <bool TA>
-inline uint2 aCoord(uint i) {
-    return TA ? uint2(i % BM, i / BM) : uint2(i / BK, i % BK);
-}
-
-template <bool TB>
-inline uint2 bCoord(uint i) {
-    return TB ? uint2(i % BK, i / BK) : uint2(i / BN, i % BN);
-}
-
-template <bool TA, bool TB>
+template <bool TA, bool TB, uint BM, uint BN, uint BK, uint WM, uint WN>
 inline void gemmTile(device const float *A, device const float *B, device float *C, device const float *bias,
-                     device float *P, constant GemmParams &p, threadgroup float *mem,
-                     uint3 tg, uint tid, uint sg) {
-    threadgroup float *As = mem;                 // [2][BM][BK]
-    threadgroup float *Bs = mem + 2 * BM * BK;   // [2][BK][BN]
-    threadgroup float *st = mem + sg * 32 * 32;  // this simdgroup's 32 x 32 block (outside the k loop)
-    const uint m0 = tg.y * BM;
-    const uint n0 = tg.x * BN;
+                  device float *P, constant GemmParams &p, threadgroup float *mem,
+                  uint3 tg, uint tid, uint sg) {
+    typedef G<BM, BN, BK, WM, WN> g;
+    threadgroup float *As = mem;
+    threadgroup float *Bs = mem + BM * g::SA;
+    const uint m0 = tg.y * BM, n0 = tg.x * BN;
     const uint k_begin = tg.z * p.k_per_split;
     const uint k_end = min(p.K, k_begin + p.k_per_split);
-    const uint sm = (sg / 2) * 32;
-    const uint sn = (sg % 2) * 32;
+    const uint sm = (sg / WN) * (BM / WM), sn = (sg % WN) * (BN / WN);
     const uint lane = tid % 32;
     const bool split = p.splits > 1;
-
-    // The accumulators start from the bias or the old C, or from zero (a
-    // split-K partial always starts from zero).
-    simdgroup_float8x8 acc[4][4];
-    if (p.init == 0 || split) {
-        UNROLL for (uint i = 0; i < 4; i++)
-            UNROLL for (uint j = 0; j < 4; j++) acc[i][j] = simdgroup_float8x8(0.0f);
-    } else {
-        for (uint r = 0; r < 32; r++) {
-            const uint m = m0 + sm + r, n = n0 + sn + lane;
-            float v = 0.0f;
-            if (m < p.M && n < p.N) v = p.init == 1 ? C[(ulong)m * p.ldc + n] : bias[n];
-            st[r * 32 + lane] = v;
-        }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        UNROLL for (uint i = 0; i < 4; i++)
-            UNROLL for (uint j = 0; j < 4; j++) simdgroup_load(acc[i][j], st + (i * 8) * 32 + j * 8, 32);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    float ra[A_PER];
-    float rb[B_PER];
-    uint k0 = k_begin;
-    UNROLL for (uint j = 0; j < A_PER; j++) {
-        const uint2 c = aCoord<TA>(tid + j * THREADS);
-        ra[j] = loadA<TA>(A, p.lda, p.M, k_end, m0 + c.x, k0 + c.y);
-    }
-    UNROLL for (uint j = 0; j < B_PER; j++) {
-        const uint2 c = bCoord<TB>(tid + j * THREADS);
-        rb[j] = loadB<TB>(B, p.ldb, k_end, p.N, k0 + c.x, n0 + c.y);
-    }
-    uint buf = 0;
-    for (; k0 < k_end; k0 += BK) {
-        threadgroup float *as = As + buf * BM * BK;
-        threadgroup float *bs = Bs + buf * BK * BN;
-        UNROLL for (uint j = 0; j < A_PER; j++) {
-            const uint2 c = aCoord<TA>(tid + j * THREADS);
-            as[c.x * BK + c.y] = ra[j];
-        }
-        UNROLL for (uint j = 0; j < B_PER; j++) {
-            const uint2 c = bCoord<TB>(tid + j * THREADS);
-            bs[c.x * BN + c.y] = rb[j];
+    simdgroup_float8x8 acc[g::TM][g::TN];
+    UNROLL for (uint i = 0; i < g::TM; i++) UNROLL for (uint j = 0; j < g::TN; j++) acc[i][j] = simdgroup_float8x8(0.0f);
+    const bool full_mn = m0 + BM <= p.M && n0 + BN <= p.N;
+    // The accumulators start from the old C or the bias (a split-K partial
+    // from zero).
+    if (p.init == 1 && !split && full_mn) {
+        UNROLL for (uint i = 0; i < g::TM; i++) UNROLL for (uint j = 0; j < g::TN; j++)
+            simdgroup_load(acc[i][j], C, p.ldc, ulong2(n0 + sn + j * 8, m0 + sm + i * 8));
+    } else if (p.init != 0 && !split) {
+        // Through an 8 x 8 staging area per simdgroup, with bounds checks.
+        threadgroup float *st = mem + sg * 64;
+        UNROLL for (uint i = 0; i < g::TM; i++) UNROLL for (uint j = 0; j < g::TN; j++) {
+            for (uint q = lane; q < 64; q += 32) {
+                const uint m = m0 + sm + i * 8 + q / 8, n = n0 + sn + j * 8 + q % 8;
+                float v = 0.0f;
+                if (m < p.M && n < p.N) v = p.init == 1 ? C[(ulong)m * p.ldc + n] : bias[n];
+                st[q] = v;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            simdgroup_load(acc[i][j], st, 8);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint k1 = k0 + BK;
-        if (k1 < k_end) {
-            UNROLL for (uint j = 0; j < A_PER; j++) {
-                const uint2 c = aCoord<TA>(tid + j * THREADS);
-                ra[j] = loadA<TA>(A, p.lda, p.M, k_end, m0 + c.x, k1 + c.y);
-            }
-            UNROLL for (uint j = 0; j < B_PER; j++) {
-                const uint2 c = bCoord<TB>(tid + j * THREADS);
-                rb[j] = loadB<TB>(B, p.ldb, k_end, p.N, k1 + c.x, n0 + c.y);
-            }
-        }
-        UNROLL for (uint kk = 0; kk < BK; kk += 8) {
-            simdgroup_float8x8 a[4];
-            simdgroup_float8x8 b[4];
-            UNROLL for (uint i = 0; i < 4; i++) simdgroup_load(a[i], as + (sm + i * 8) * BK + kk, BK);
-            UNROLL for (uint j = 0; j < 4; j++) simdgroup_load(b[j], bs + kk * BN + sn + j * 8, BN);
-            UNROLL for (uint i = 0; i < 4; i++)
-                UNROLL for (uint j = 0; j < 4; j++) simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
-        }
-        buf ^= 1;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    // Stage each simdgroup's 32 x 32 block, then write with bounds checks.
-    UNROLL for (uint i = 0; i < 4; i++)
-        UNROLL for (uint j = 0; j < 4; j++) simdgroup_store(acc[i][j], st + (i * 8) * 32 + j * 8, 32);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint r = 0; r < 32; r++) {
-        const uint m = m0 + sm + r;
-        const uint n = n0 + sn + lane;
-        if (m >= p.M || n >= p.N) continue;
-        const float v = st[r * 32 + lane];
-        if (split) P[((ulong)tg.z * p.M + m) * p.N + n] = v;
-        else C[(ulong)m * p.ldc + n] = v;
+    const bool a_vec = p.lda % 4 == 0;
+    const bool b_vec = (p.ldb % 4 == 0);
+    for (uint k0 = k_begin; k0 < k_end; k0 += BK) {
+        const bool full = full_mn && k0 + BK <= k_end;
+        // A: element (m, k). Contiguous dim: k (TA false) or m (TA true).
+        UNROLL for (uint v = 0; v < g::A_VEC; v++) {
+            const uint i = (tid + v * g::THREADS) * 4;
+            if (!TA) {
+                const uint m = i / BK, k = i % BK;
+                float4 x;
+                if (full && a_vec) {
+                    x = float4(*(device const packed_float4 *)(A + (ulong)(m0 + m) * p.lda + k0 + k));
+                } else {
+                    UNROLL for (uint c = 0; c < 4; c++) {
+                        const uint mm = m0 + m, kk = k0 + k + c;
+                        x[c] = (mm < p.M && kk < k_end) ? A[(ulong)mm * p.lda + kk] : 0.0f;
+                    }
+                }
+                *(threadgroup float4 *)(As + m * g::SA + k) = x;
+            } else {
+                const uint m = i % BM, k = i / BM;
+                float4 x;
+                if (full && a_vec) {
+                    x = float4(*(device const packed_float4 *)(A + (ulong)(k0 + k) * p.lda + m0 + m));
+                } else {
+                    UNROLL for (uint c = 0; c < 4; c++) {
+                        const uint mm = m0 + m + c, kk = k0 + k;
+                        x[c] = (mm < p.M && kk < k_end) ? A[(ulong)kk * p.lda + mm] : 0.0f;
+                    }
+                }
+                UNROLL for (uint c = 0; c < 4; c++) As[(m + c) * g::SA + k] = x[c];
+            }
+        }
+        // B: element (k, n). Contiguous: n (TB false) or k (TB true).
+        UNROLL for (uint v = 0; v < g::B_VEC; v++) {
+            const uint i = (tid + v * g::THREADS) * 4;
+            if (!TB) {
+                const uint k = i / BN, n = i % BN;
+                float4 x;
+                if (full && b_vec) {
+                    x = float4(*(device const packed_float4 *)(B + (ulong)(k0 + k) * p.ldb + n0 + n));
+                } else {
+                    UNROLL for (uint c = 0; c < 4; c++) {
+                        const uint kk = k0 + k, nn = n0 + n + c;
+                        x[c] = (kk < k_end && nn < p.N) ? B[(ulong)kk * p.ldb + nn] : 0.0f;
+                    }
+                }
+                *(threadgroup float4 *)(Bs + k * g::SB + n) = x;
+            } else {
+                const uint k = i % BK, n = i / BK;
+                float4 x;
+                if (full && b_vec) {
+                    x = float4(*(device const packed_float4 *)(B + (ulong)(n0 + n) * p.ldb + k0 + k));
+                } else {
+                    UNROLL for (uint c = 0; c < 4; c++) {
+                        const uint kk = k0 + k + c, nn = n0 + n;
+                        x[c] = (kk < k_end && nn < p.N) ? B[(ulong)nn * p.ldb + kk] : 0.0f;
+                    }
+                }
+                UNROLL for (uint c = 0; c < 4; c++) Bs[(k + c) * g::SB + n] = x[c];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        UNROLL for (uint kk = 0; kk < BK; kk += 8) {
+            simdgroup_float8x8 a[g::TM], b[g::TN];
+            UNROLL for (uint i = 0; i < g::TM; i++) simdgroup_load(a[i], As + (sm + i * 8) * g::SA + kk, g::SA);
+            UNROLL for (uint j = 0; j < g::TN; j++) simdgroup_load(b[j], Bs + kk * g::SB + sn + j * 8, g::SB);
+            UNROLL for (uint i = 0; i < g::TM; i++) UNROLL for (uint j = 0; j < g::TN; j++)
+                simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    // Store: direct when inside, else through 8 x 8 staging.
+    device float *out = split ? P + (ulong)tg.z * p.M * p.N : C;
+    const uint ldo = split ? p.N : p.ldc;
+    if (full_mn) {
+        UNROLL for (uint i = 0; i < g::TM; i++) UNROLL for (uint j = 0; j < g::TN; j++)
+            simdgroup_store(acc[i][j], out, ldo, ulong2(n0 + sn + j * 8, m0 + sm + i * 8));
+        return;
+    }
+    threadgroup float *st = mem + sg * 64;
+    UNROLL for (uint i = 0; i < g::TM; i++) UNROLL for (uint j = 0; j < g::TN; j++) {
+        simdgroup_store(acc[i][j], st, 8);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint q = lane; q < 64; q += 32) {
+            const uint m = m0 + sm + i * 8 + q / 8, n = n0 + sn + j * 8 + q % 8;
+            if (m < p.M && n < p.N) out[(ulong)m * ldo + n] = st[q];
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
@@ -167,8 +188,8 @@ inline void gemmTile(device const float *A, device const float *B, device float 
                      device float *P [[buffer(4)]], constant GemmParams &p [[buffer(5)]],           \
                      uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
                      uint sg [[simdgroup_index_in_threadgroup]]) {                                  \
-        threadgroup float mem[2 * BM * BK + 2 * BK * BN];                                          \
-        gemmTile<TA, TB>(A, B, C, bias, P, p, mem, tg, tid, sg);                                    \
+        threadgroup float mem[G<64, 64, 16, 2, 2>::MEM];                                           \
+        gemmTile<TA, TB, 64, 64, 16, 2, 2>(A, B, C, bias, P, p, mem, tg, tid, sg);                  \
     }
 
 GEMM_KERNEL(gemm_nn, false, false)
