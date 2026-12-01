@@ -17,6 +17,7 @@ const Matrix = tensor.Matrix;
 const Buffer = tensor.Buffer;
 const Linear = tensor.Linear;
 const Activation = tensor.Activation;
+const gemm_mod = @import("gemm.zig");
 const featurize = @import("featurize.zig");
 const AtomMode = featurize.AtomMode;
 const BatchGraph = featurize.BatchGraph;
@@ -402,9 +403,17 @@ const Loader = struct {
         return self.unsupported("{s} activation '{s}'", .{ where, name });
     }
 
+    /// A float attribute of a pickled activation module: from its state
+    /// (`torch.save` of the module), or the first argument of the call
+    /// that built it (`LeakyReLU(0.01)`, as zchemprop writes it).
     fn moduleFloat(self: *Loader, o: *pickle.Object, comptime where: []const u8, key: []const u8) LoadError!f64 {
-        const state = o.state orelse return self.invalid("{s} activation module without state", .{where});
-        return self.float(state, where, key, null);
+        if (o.state) |state| return self.float(state, where, key, null);
+        if (!o.newobj) if (o.args.sequence()) |args| if (args.len == 1) return switch (args[0]) {
+            .float => |f| f,
+            .int => |i| @floatFromInt(i),
+            else => self.invalid("{s} activation argument is not a number", .{where}),
+        };
+        return self.invalid("{s} activation module without state", .{where});
     }
 
     fn scaleTransform(self: *Loader, prefix: []const u8, width: usize) LoadError!FeatureScale {
@@ -671,10 +680,17 @@ pub const Workspace = struct {
     f1: Buffer = .{},
     f2: Buffer = .{},
     counts: std.ArrayList(f32) = .empty,
+    gemm: ?gemm_mod.Workspace(f32) = null,
 
     pub fn deinit(self: *Workspace, gpa: Allocator) void {
         inline for (.{ "x", "h0", "h", "tmp", "m_atoms", "m", "vm", "hv", "z", "f1", "f2" }) |f| @field(self, f).deinit(gpa);
         self.counts.deinit(gpa);
+        if (self.gemm) |*g| g.deinit();
+    }
+
+    fn products(self: *Workspace, gpa: Allocator) Allocator.Error!*gemm_mod.Workspace(f32) {
+        if (self.gemm == null) self.gemm = try gemm_mod.Workspace(f32).init(gpa, 1);
+        return &self.gemm.?;
     }
 };
 
@@ -722,7 +738,8 @@ pub fn fingerprint(model: *const Model, gpa: Allocator, ws: *Workspace, g: *Batc
         if (model.message_passing == .bond) @memcpy(r[d_v..], E.constRow(e));
     }
     const h0 = try ws.h0.matrix(gpa, n_edges, d_h);
-    model.W_i.forward(h0, x);
+    const gws = try ws.products(gpa);
+    try model.W_i.forward(gws, h0, x);
     const h = try ws.h.matrix(gpa, n_edges, d_h);
     @memcpy(h.data, h0.data);
     model.tau.apply(h);
@@ -744,7 +761,7 @@ pub fn fingerprint(model: *const Model, gpa: Allocator, ws: *Workspace, g: *Batc
                 for (0..n_edges) |e| {
                     for (m.row(e), ma.constRow(src[e]), h.constRow(rev[e])) |*o, a, b| o.* = a - b;
                 }
-                model.W_h.forward(tmp, m);
+                try model.W_h.forward(gws, tmp, m);
             },
             .atom => {
                 // M = (sum of (H || E) into each atom)[src]
@@ -758,7 +775,7 @@ pub fn fingerprint(model: *const Model, gpa: Allocator, ws: *Workspace, g: *Batc
                 scatterSum(ma, hc, dst);
                 const m = try ws.m.matrix(gpa, n_edges, w);
                 for (0..n_edges) |e| @memcpy(m.row(e), ma.constRow(src[e]));
-                model.W_h.forward(tmp, m);
+                try model.W_h.forward(gws, tmp, m);
             },
         }
         for (h.data, h0.data, tmp.data) |*o, a, b| o.* = a + b;
@@ -773,7 +790,7 @@ pub fn fingerprint(model: *const Model, gpa: Allocator, ws: *Workspace, g: *Batc
         @memcpy(vm.row(i)[d_v..], mv.constRow(i));
     }
     const hv = try ws.hv.matrix(gpa, n_atoms, d_h);
-    model.W_o.forward(hv, vm);
+    try model.W_o.forward(gws, hv, vm);
     model.tau.apply(hv);
 
     // Aggregation over the atoms of each molecule.
@@ -803,7 +820,7 @@ pub fn fingerprint(model: *const Model, gpa: Allocator, ws: *Workspace, g: *Batc
         },
         .attentive => |*w| {
             const logits = try ws.tmp.matrix(gpa, n_atoms, 1);
-            w.forward(logits, hv);
+            try w.forward(gws, logits, hv);
             for (logits.data) |*v| v.* = @exp(v.*);
             ws.counts.clearRetainingCapacity();
             try ws.counts.appendNTimes(gpa, 0, n);
@@ -833,7 +850,7 @@ fn runFfn(model: *const Model, gpa: Allocator, ws: *Workspace, z: Matrix, stop: 
         if (k > 0) model.ffn_act.apply(cur);
         const buf = if (k % 2 == 0) &ws.f1 else &ws.f2;
         const out = try buf.matrix(gpa, cur.rows, l.out_features);
-        l.forward(out, cur);
+        try l.forward(try ws.products(gpa), out, cur);
         cur = out;
     }
     if (stop > model.ffn.len) {

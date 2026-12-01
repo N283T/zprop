@@ -14,6 +14,15 @@ pub const torchfile = @import("torchfile.zig");
 pub const pickle = @import("pickle.zig");
 pub const zip = @import("zip.zig");
 pub const csv = @import("csv.zig");
+pub const gemm = @import("gemm.zig");
+pub const team = @import("team.zig");
+pub const rng = @import("rng.zig");
+pub const split = @import("split.zig");
+pub const net = @import("net.zig");
+pub const loss = @import("loss.zig");
+pub const metrics = @import("metrics.zig");
+pub const train = @import("train.zig");
+pub const writer = @import("writer.zig");
 
 test {
     _ = featurize;
@@ -23,4 +32,13 @@ test {
     _ = pickle;
     _ = zip;
     _ = csv;
+    _ = gemm;
+    _ = team;
+    _ = rng;
+    _ = split;
+    _ = net;
+    _ = loss;
+    _ = metrics;
+    _ = train;
+    _ = writer;
 }

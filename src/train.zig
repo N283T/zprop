@@ -1,0 +1,695 @@
+//! `chemprop train` for single molecules: one replicate's models, trained
+//! as chemprop and Lightning train them (`chemprop/cli/train.py`,
+//! `models/model.py`, `schedulers.py`, torch's Adam and
+//! `clip_grad_norm_`, Lightning's checkpoint and early stopping
+//! callbacks).
+//!
+//! Per optimizer step: forward in training mode, the loss, its gradient,
+//! optional clipping of the global gradient norm, an Adam step with the
+//! learning rate of the Noam-like schedule, which advances per step. Per
+//! epoch: the batches of a shuffle that continues from epoch to epoch (and
+//! from one ensemble member to the next: chemprop's members share one
+//! sampler), then validation in evaluation mode with the targets still
+//! scaled. The best epoch by the tracked value is kept; its model is
+//! written and gives the test predictions.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const featurize = @import("featurize.zig");
+const net = @import("net.zig");
+const loss_mod = @import("loss.zig");
+const metrics_mod = @import("metrics.zig");
+const Metric = metrics_mod.Metric;
+const rng = @import("rng.zig");
+const writer = @import("writer.zig");
+const model_mod = @import("model.zig");
+const Team = @import("team.zig").Team;
+
+pub const Tracking = union(enum) {
+    val_loss,
+    metric: Metric,
+
+    pub fn name(self: Tracking, buf: []u8) []const u8 {
+        return switch (self) {
+            .val_loss => "val_loss",
+            .metric => |m| std.fmt.bufPrint(buf, "val/{s}", .{m.name()}) catch "val/?",
+        };
+    }
+};
+
+pub const Settings = struct {
+    arch: net.Arch,
+    epochs: usize = 50,
+    warmup_epochs: usize = 2,
+    init_lr: f64 = 1e-4,
+    max_lr: f64 = 1e-3,
+    final_lr: f64 = 1e-4,
+    batch_size: usize = 64,
+    /// Epochs without improvement before stopping (chemprop: the number of
+    /// epochs when not given, which never stops).
+    patience: ?usize = null,
+    min_delta: f64 = 0,
+    grad_clip: ?f64 = null,
+    ensemble_size: usize = 1,
+    metrics: []const Metric,
+    tracking: Tracking = .val_loss,
+    pytorch_seed: u64,
+    data_seed: u32 = 0,
+    task_weights: []const f32,
+    /// The target column names written into the model.
+    output_columns: []const []const u8,
+    /// For testing: move every initial weight one ulp up or down (signs
+    /// from this seed), to measure how far rounding-level differences
+    /// carry a run.
+    perturb_init: ?u64 = null,
+};
+
+/// Every row of the input, featurized.
+pub const Dataset = struct {
+    graphs: []const featurize.MolGraph,
+    /// `n x t` targets as read (NaN for missing).
+    y: []const f32,
+    /// Row weights.
+    w: []const f32,
+    t: usize,
+};
+
+pub const Sets = struct {
+    train: []const u32,
+    val: []const u32,
+    @"test": []const u32,
+};
+
+pub const EpochRow = struct {
+    epoch: usize,
+    /// Optimizer steps taken so far minus one (Lightning's `step` column).
+    step: usize,
+    train_loss: f64,
+    val_loss: ?f64,
+    metrics: []f64,
+    lr: f64,
+};
+
+pub const ModelResult = struct {
+    /// The written model (`best.pt`).
+    file: []u8,
+    best_epoch: usize,
+    epochs: []EpochRow,
+    stopped_early: bool,
+    /// Test predictions as `model.zig` computes them from `file`:
+    /// `n_test x outputSize`.
+    test_preds: []f32,
+    /// `test/<metric>` per metric (task means), and per task.
+    test_scores: []f64,
+    test_task_scores: [][]f64,
+    trace: ?*Trace = null,
+};
+
+pub const Env = struct {
+    gpa: Allocator,
+    arena: Allocator,
+    team: *Team,
+    log: *std.Io.Writer,
+    quiet: bool = false,
+    /// Record a `Trace` of every model (for the comparisons with chemprop).
+    trace: bool = false,
+};
+
+/// What the comparison with chemprop's instrumented run looks at: the
+/// initial weights, the batch order of every epoch, and the learning rate,
+/// loss and target count of every optimizer step.
+pub const Trace = struct {
+    init_file: []u8 = &.{},
+    orders: std.ArrayList([]u32) = .empty,
+    lr: std.ArrayList(f64) = .empty,
+    loss: std.ArrayList(f64) = .empty,
+    count: std.ArrayList(usize) = .empty,
+};
+
+/// chemprop's learning rate at optimizer step `s` (0-based):
+/// `build_NoamLike_LRSched` through `LambdaLR` (base `init_lr`).
+pub fn learningRate(s: usize, warmup: usize, cooldown: usize, init_lr: f64, max_lr: f64, final_lr: f64) f64 {
+    const step: f64 = @floatFromInt(s);
+    if (s < warmup) {
+        const factor = (max_lr - init_lr) / @as(f64, @floatFromInt(warmup));
+        return init_lr * (step * factor / init_lr + 1);
+    } else if (s < warmup + cooldown) {
+        const cf = std.math.pow(f64, final_lr / max_lr, 1 / @as(f64, @floatFromInt(cooldown)));
+        return init_lr * ((max_lr * std.math.pow(f64, cf, @as(f64, @floatFromInt(s - warmup)))) / init_lr);
+    }
+    return init_lr * (final_lr / init_lr);
+}
+
+/// torch's single-tensor Adam (betas 0.9 and 0.999, eps 1e-8, no weight
+/// decay), step `k` (1-based) on every parameter, in float32 with torch's
+/// order of operations: `m = lerp(m, g, 1 - beta1)` (a fused
+/// multiply-add), `v = v * beta2 + (1 - beta2) * g * g`,
+/// `p += -lr / bc1 * m / (sqrt(v) / sqrt(bc2) + eps)`.
+pub fn adamStep(params: []f32, grad: []const f32, m: []f32, v: []f32, k: u64, lr: f64) void {
+    const c = AdamConsts.at(k, lr);
+    c.apply(params, grad, m, v);
+}
+
+/// `adamStep` on the team, in fixed chunks (each element is independent).
+pub fn adamStepTeam(team: *Team, params: []f32, grad: []const f32, m: []f32, v: []f32, k: u64, lr: f64) void {
+    const Ctx = struct {
+        c: AdamConsts,
+        p: []f32,
+        g: []const f32,
+        m: []f32,
+        v: []f32,
+        fn body(x: @This(), lo: usize, hi: usize) void {
+            x.c.apply(x.p[lo..hi], x.g[lo..hi], x.m[lo..hi], x.v[lo..hi]);
+        }
+    };
+    team.ranges(params.len, 1 << 15, Ctx{ .c = AdamConsts.at(k, lr), .p = params, .g = grad, .m = m, .v = v }, Ctx.body);
+}
+
+const AdamConsts = struct {
+    w1: f32,
+    b2: f32,
+    w2: f32,
+    step_size: f32,
+    bc2_sqrt: f32,
+
+    fn at(k: u64, lr: f64) AdamConsts {
+        const beta1: f64 = 0.9;
+        const beta2: f64 = 0.999;
+        const kf: f64 = @floatFromInt(k);
+        const bc1 = 1 - std.math.pow(f64, beta1, kf);
+        const bc2 = 1 - std.math.pow(f64, beta2, kf);
+        return .{
+            .w1 = @floatCast(1 - beta1),
+            .b2 = @floatCast(beta2),
+            .w2 = @floatCast(1 - beta2),
+            .step_size = @floatCast(-(lr / bc1)),
+            .bc2_sqrt = @floatCast(std.math.sqrt(bc2)),
+        };
+    }
+
+    fn apply(c: AdamConsts, params: []f32, grad: []const f32, m: []f32, v: []f32) void {
+        const eps: f32 = 1e-8;
+        for (params, grad, m, v) |*p, g, *mm, *vv| {
+            mm.* = @mulAdd(f32, c.w1, g - mm.*, mm.*);
+            vv.* = vv.* * c.b2;
+            vv.* = vv.* + c.w2 * g * g;
+            const denom = @sqrt(vv.*) / c.bc2_sqrt + eps;
+            p.* = p.* + c.step_size * mm.* / denom;
+        }
+    }
+};
+
+/// `clip_grad_norm_` (L2 over every gradient): scales the gradients by
+/// `min(1, clip / (norm + 1e-6))`. Returns the norm.
+pub fn clipGradients(grad: []f32, clip: f64) f64 {
+    var s: f64 = 0;
+    for (grad) |g| s += @as(f64, g) * g;
+    const norm = @sqrt(s);
+    const coef = @min(1.0, clip / (norm + 1e-6));
+    const c: f32 = @floatCast(coef);
+    for (grad) |*g| g.* *= c;
+    return norm;
+}
+
+/// A batch: the stacked graphs, their index lists, targets and weights.
+const Batcher = struct {
+    bg: featurize.BatchGraph,
+    index: net.GraphIndex = .{},
+    y: std.ArrayList(f32) = .empty,
+    w: std.ArrayList(f32) = .empty,
+
+    fn init(d_v: usize, d_e: usize) Batcher {
+        return .{ .bg = .init(d_v, d_e) };
+    }
+
+    fn deinit(self: *Batcher, gpa: Allocator) void {
+        self.bg.deinit(gpa);
+        self.index.deinit(gpa);
+        self.y.deinit(gpa);
+        self.w.deinit(gpa);
+    }
+
+    /// Rows `rows` of `data`, targets from `y` (`n x t`, indexed by the
+    /// same row numbers).
+    fn fill(self: *Batcher, gpa: Allocator, data: *const Dataset, rows: []const u32, y: []const f32) !net.Graph {
+        self.bg.clear();
+        self.y.clearRetainingCapacity();
+        self.w.clearRetainingCapacity();
+        for (rows) |r| {
+            try self.bg.append(gpa, &data.graphs[r]);
+            try self.y.appendSlice(gpa, y[r * data.t ..][0..data.t]);
+            try self.w.append(gpa, data.w[r]);
+        }
+        try self.index.build(gpa, self.bg.n_mols, self.bg.batch.items, self.bg.src.items, self.bg.dst.items);
+        return self.index.graph(self.bg.n_mols, self.bg.V.items, self.bg.E.items, self.bg.src.items, self.bg.dst.items, self.bg.rev.items);
+    }
+};
+
+/// Target scaling of regression (scikit-learn's `StandardScaler` on the
+/// training rows, in f64): mean and population standard deviation per
+/// task; 1 for a (nearly) constant task.
+pub const Scaler = struct {
+    mean: []f64,
+    scale: []f64,
+
+    pub fn fit(gpa: Allocator, data: *const Dataset, rows: []const u32) !Scaler {
+        const t = data.t;
+        const mean = try gpa.alloc(f64, t);
+        errdefer gpa.free(mean);
+        const scale = try gpa.alloc(f64, t);
+        for (0..t) |k| {
+            var n: f64 = 0;
+            var s: f64 = 0;
+            for (rows) |r| {
+                const v = data.y[r * t + k];
+                if (std.math.isNan(v)) continue;
+                n += 1;
+                s += v;
+            }
+            const mu = s / n;
+            // `_incremental_mean_and_var`: corrected two-pass variance.
+            var sq: f64 = 0;
+            var corr: f64 = 0;
+            for (rows) |r| {
+                const v = data.y[r * t + k];
+                if (std.math.isNan(v)) continue;
+                const d = @as(f64, v) - mu;
+                sq += d * d;
+                corr += d;
+            }
+            const variance = (sq - corr * corr / n) / n;
+            mean[k] = mu;
+            // `_is_constant_feature`.
+            const eps = std.math.floatEps(f64);
+            const bound = n * eps * variance + (n * mu * eps) * (n * mu * eps);
+            scale[k] = if (variance <= bound) 1 else @sqrt(variance);
+        }
+        return .{ .mean = mean, .scale = scale };
+    }
+
+    /// `(y - mean) / scale` in f64, then f32 (missing stays NaN).
+    pub fn apply(self: Scaler, y: []f32, t: usize) void {
+        for (y, 0..) |*v, i| {
+            if (std.math.isNan(v.*)) continue;
+            const k = i % t;
+            v.* = @floatCast((@as(f64, v.*) - self.mean[k]) / self.scale[k]);
+        }
+    }
+};
+
+/// Everything shared by the models of one replicate.
+pub const Replicate = struct {
+    env: Env,
+    data: *const Dataset,
+    sets: Sets,
+    settings: *const Settings,
+    index: usize,
+    /// Targets as training and validation see them (scaled for
+    /// regression), `n x t` by data row.
+    y_scaled: []f32,
+    scaler: ?Scaler,
+    /// The shared train sampler (`SeededSampler`): numpy's default_rng
+    /// over positions in the training set.
+    sampler: rng.Pcg64,
+    order: []u32,
+    layout: net.Layout,
+
+    pub fn init(env: Env, data: *const Dataset, sets: Sets, settings: *const Settings, index: usize) !Replicate {
+        const gpa = env.arena;
+        const y = try gpa.dupe(f32, data.y);
+        var scaler: ?Scaler = null;
+        if (settings.arch.task == .regression) {
+            scaler = try Scaler.fit(gpa, data, sets.train);
+            scaler.?.apply(y, data.t);
+        }
+        const order = try gpa.alloc(u32, sets.train.len);
+        for (order, 0..) |*o, i| o.* = @intCast(i);
+        return .{
+            .env = env,
+            .data = data,
+            .sets = sets,
+            .settings = settings,
+            .index = index,
+            .y_scaled = y,
+            .scaler = scaler,
+            .sampler = rng.Pcg64.init(settings.data_seed),
+            .order = order,
+            .layout = try net.Layout.init(gpa, settings.arch),
+        };
+    }
+
+    pub fn stepsPerEpoch(self: *const Replicate) usize {
+        const n = self.sets.train.len;
+        const b = self.settings.batch_size;
+        // Batch norm: chemprop drops the last partial batch.
+        return if (self.settings.arch.batch_norm) n / b else (n + b - 1) / b;
+    }
+
+    /// Trains ensemble member `j`.
+    pub fn trainModel(self: *Replicate, j: usize) !ModelResult {
+        const env = self.env;
+        const gpa = env.gpa;
+        const arena = env.arena;
+        const s = self.settings;
+        const a = s.arch;
+        const l = self.layout;
+        const seed = s.pytorch_seed +% j;
+        const params = try gpa.alloc(f32, l.total);
+        defer gpa.free(params);
+        net.initParams(a, l, params, seed);
+        if (s.perturb_init) |ps| {
+            var g = std.Random.DefaultPrng.init(ps +% j);
+            const r = g.random();
+            for (params) |*p| p.* = if (r.boolean()) std.math.nextAfter(f32, p.*, std.math.inf(f32)) else std.math.nextAfter(f32, p.*, -std.math.inf(f32));
+        }
+        const grad = try gpa.alloc(f32, l.total);
+        defer gpa.free(grad);
+        const m1 = try gpa.alloc(f32, l.total);
+        defer gpa.free(m1);
+        const m2 = try gpa.alloc(f32, l.total);
+        defer gpa.free(m2);
+        @memset(m1, 0);
+        @memset(m2, 0);
+        const best = try gpa.alloc(f32, l.total);
+        defer gpa.free(best);
+        @memcpy(best, params);
+        const bn_mean = try gpa.alloc(f32, a.d_h);
+        defer gpa.free(bn_mean);
+        const bn_var = try gpa.alloc(f32, a.d_h);
+        defer gpa.free(bn_var);
+        @memset(bn_mean, 0);
+        @memset(bn_var, 1);
+        var bn: net.BnState(f32) = .{ .mean = bn_mean, .variance = bn_var };
+        const best_bn_mean = try gpa.dupe(f32, bn_mean);
+        defer gpa.free(best_bn_mean);
+        const best_bn_var = try gpa.dupe(f32, bn_var);
+        defer gpa.free(best_bn_var);
+        var best_bn_batches: i64 = 0;
+
+        var cache = try net.Cache(f32).init(gpa, a, env.team.count());
+        defer cache.deinit();
+        var batcher = Batcher.init(a.d_v, a.d_e);
+        defer batcher.deinit(gpa);
+        const the_net: net.Net(f32) = .{ .arch = a, .layout = l, .team = env.team };
+        const kind = loss_mod.Kind.forTask(a.task);
+        const d_out_buf = try gpa.alloc(f32, s.batch_size * a.nOut());
+        defer gpa.free(d_out_buf);
+        const dropout = rng.Dropout.init(seed ^ (@as(u64, self.index) << 48));
+
+        const spe = self.stepsPerEpoch();
+        const warmup = s.warmup_epochs * spe;
+        const cooldown = (s.epochs - s.warmup_epochs) * spe;
+        const patience = s.patience orelse s.epochs;
+        const has_val = self.sets.val.len > 0;
+        // The monitored value: val_loss or a val metric; train_loss
+        // without a validation set.
+        const higher = switch (s.tracking) {
+            .val_loss => false,
+            .metric => |m| has_val and m.higherIsBetter(),
+        };
+        var best_score: ?f32 = null;
+        var es_best: f32 = if (higher) -std.math.inf(f32) else std.math.inf(f32);
+        var wait: usize = 0;
+        var best_epoch: usize = 0;
+        var stopped_early = false;
+        var rows: std.ArrayList(EpochRow) = .empty;
+        var step: usize = 0;
+        var warned_empty = false;
+        const batch_rows = try gpa.alloc(u32, s.batch_size);
+        defer gpa.free(batch_rows);
+
+        var trace: ?*Trace = null;
+        if (env.trace) {
+            trace = try arena.create(Trace);
+            trace.?.* = .{ .init_file = try self.writeModel(params, bn_mean, bn_var, 0) };
+        }
+        var epoch: usize = 0;
+        while (epoch < s.epochs) : (epoch += 1) {
+            rng.shuffle(&self.sampler, u32, self.order);
+            if (trace) |tr| try tr.orders.append(arena, try arena.dupe(u32, self.order));
+            var epoch_loss: loss_mod.Sum = .{};
+            var lr: f64 = s.init_lr;
+            for (0..spe) |b| {
+                const lo = b * s.batch_size;
+                const hi = @min(lo + s.batch_size, self.order.len);
+                const br = batch_rows[0 .. hi - lo];
+                for (br, self.order[lo..hi]) |*r, pos| r.* = self.sets.train[pos];
+                const g = try batcher.fill(gpa, self.data, br, self.y_scaled);
+                const opt: net.Net(f32).Options = .{ .mode = .train, .dropout = if (a.dropout > 0) dropout.at(step, 0) else null };
+                const out = try the_net.forward(params, &bn, g, &cache, opt);
+                const d_out = d_out_buf[0 .. g.n_mols * a.nOut()];
+                const ls = loss_mod.compute(f32, kind, out, batcher.y.items, batcher.w.items, s.task_weights, a.n_classes, d_out);
+                if (ls.count == 0 and !warned_empty) {
+                    warned_empty = true;
+                    env.log.print("zchemprop: a training batch has no target values; its gradient is taken as 0 (chemprop's loss would be NaN)\n", .{}) catch {};
+                }
+                epoch_loss.add(ls);
+                try the_net.backward(params, grad, g, &cache, d_out, opt);
+                if (s.grad_clip) |c| _ = clipGradients(grad, c);
+                lr = learningRate(step, warmup, cooldown, s.init_lr, s.max_lr, s.final_lr);
+                step += 1;
+                adamStepTeam(env.team, params, grad, m1, m2, step, lr);
+                if (trace) |tr| {
+                    try tr.lr.append(arena, lr);
+                    try tr.loss.append(arena, ls.value());
+                    try tr.count.append(arena, ls.count);
+                }
+            }
+            const train_loss = epoch_loss.value();
+            var row: EpochRow = .{
+                .epoch = epoch,
+                .step = step -| 1,
+                .train_loss = train_loss,
+                .val_loss = null,
+                .metrics = try arena.alloc(f64, s.metrics.len),
+                .lr = lr,
+            };
+            var monitored: f64 = train_loss;
+            if (has_val) {
+                const ev = try self.evaluate(&the_net, params, &bn, &cache, &batcher, self.sets.val, self.y_scaled, kind);
+                row.val_loss = ev.loss;
+                for (s.metrics, row.metrics) |mt, *v| v.* = try metrics_mod.pooled(gpa, mt, ev.data(self.data.t, a));
+                gpa.free(ev.preds);
+                gpa.free(ev.targets);
+                monitored = switch (s.tracking) {
+                    .val_loss => ev.loss,
+                    .metric => |mt| row.metrics[std.mem.indexOfScalar(Metric, s.metrics, mt).?],
+                };
+            } else @memset(row.metrics, std.math.nan(f64));
+            try rows.append(arena, row);
+            // Lightning compares float32 values; NaN counts as the worst.
+            var cur: f32 = @floatCast(monitored);
+            if (std.math.isNan(cur)) cur = if (higher) -std.math.inf(f32) else std.math.inf(f32);
+            const better = if (best_score) |bs| (if (higher) cur > bs else cur < bs) else true;
+            if (better) {
+                best_score = cur;
+                best_epoch = epoch;
+                @memcpy(best, params);
+                @memcpy(best_bn_mean, bn_mean);
+                @memcpy(best_bn_var, bn_var);
+                best_bn_batches = bn.batches;
+            }
+            if (!env.quiet) try self.logEpoch(j, row);
+            // Early stopping (a non-finite value stops at once).
+            const raw: f32 = @floatCast(monitored);
+            if (!std.math.isFinite(raw)) {
+                stopped_early = true;
+                if (!env.quiet) try env.log.print("zchemprop: stopping: the monitored value is {d}\n", .{raw});
+                break;
+            }
+            const md: f32 = @floatCast(s.min_delta);
+            const improved = if (higher) raw - md > es_best else raw + md < es_best;
+            if (improved) {
+                es_best = raw;
+                wait = 0;
+            } else {
+                wait += 1;
+                if (wait >= patience) {
+                    stopped_early = true;
+                    if (!env.quiet) try env.log.print("zchemprop: early stopping after epoch {d}\n", .{epoch});
+                    break;
+                }
+            }
+        }
+
+        // The best model, written and read back: test predictions come
+        // from the file as `zchemprop predict` computes them.
+        const file = try self.writeModel(best, best_bn_mean, best_bn_var, best_bn_batches);
+        var result: ModelResult = .{
+            .file = file,
+            .best_epoch = best_epoch,
+            .epochs = rows.items,
+            .stopped_early = stopped_early,
+            .test_preds = &.{},
+            .test_scores = try arena.alloc(f64, s.metrics.len),
+            .test_task_scores = try arena.alloc([]f64, s.metrics.len),
+            .trace = trace,
+        };
+        if (self.sets.@"test".len > 0) try self.testModel(&result);
+        return result;
+    }
+
+    const Eval = struct {
+        loss: f64,
+        /// `forward()` outputs as chemprop's metrics see them in
+        /// validation: n x t (n x t x k for multiclass), probabilities for
+        /// the classifiers, scaled values for regression.
+        preds: []f64,
+        targets: []f32,
+        n: usize,
+
+        fn data(self: Eval, t: usize, a: net.Arch) metrics_mod.Data {
+            return .{ .preds = self.preds, .targets = self.targets, .n = self.n, .t = t, .k = if (a.task == .multiclass) a.n_classes else 1 };
+        }
+    };
+
+    fn evaluate(self: *Replicate, the_net: *const net.Net(f32), params: []const f32, bn: *net.BnState(f32), cache: *net.Cache(f32), batcher: *Batcher, rows: []const u32, y: []const f32, kind: loss_mod.Kind) !Eval {
+        const gpa = self.env.gpa;
+        const a = self.settings.arch;
+        const t = self.data.t;
+        const width = a.nOut();
+        const preds = try gpa.alloc(f64, rows.len * width);
+        errdefer gpa.free(preds);
+        const targets = try gpa.alloc(f32, rows.len * t);
+        errdefer gpa.free(targets);
+        var sum: loss_mod.Sum = .{};
+        const bs = self.settings.batch_size;
+        var lo: usize = 0;
+        while (lo < rows.len) : (lo += bs) {
+            const hi = @min(lo + bs, rows.len);
+            const g = try batcher.fill(gpa, self.data, rows[lo..hi], y);
+            const out = try the_net.forward(params, bn, g, cache, .{ .mode = .eval });
+            sum.add(loss_mod.compute(f32, kind, out, batcher.y.items, batcher.w.items, self.settings.task_weights, a.n_classes, null));
+            @memcpy(targets[lo * t .. hi * t], batcher.y.items);
+            const dst = preds[lo * width .. hi * width];
+            switch (a.task) {
+                .regression => for (dst, out) |*d, o| {
+                    d.* = o;
+                },
+                .classification => for (dst, out) |*d, o| {
+                    d.* = loss_mod.sigmoid(f32, o);
+                },
+                .multiclass => {
+                    const k = a.n_classes;
+                    var i: usize = 0;
+                    while (i < out.len) : (i += k) {
+                        var buf: [64]f32 = undefined;
+                        @memcpy(buf[0..k], out[i..][0..k]);
+                        @import("tensor.zig").softmax(buf[0..k]);
+                        for (dst[i..][0..k], buf[0..k]) |*d, v| d.* = v;
+                    }
+                },
+            }
+        }
+        return .{ .loss = sum.value(), .preds = preds, .targets = targets, .n = rows.len };
+    }
+
+    fn writeModel(self: *Replicate, params: []const f32, bn_mean: []const f32, bn_var: []const f32, bn_batches: i64) ![]u8 {
+        const s = self.settings;
+        const a = s.arch;
+        const arena = self.env.arena;
+        var out_mean: ?[]f32 = null;
+        var out_scale: ?[]f32 = null;
+        if (self.scaler) |sc| {
+            out_mean = try arena.alloc(f32, self.data.t);
+            out_scale = try arena.alloc(f32, self.data.t);
+            for (out_mean.?, out_scale.?, sc.mean, sc.scale) |*m, *x, mu, sd| {
+                m.* = @floatCast(mu);
+                x.* = @floatCast(sd);
+            }
+        }
+        return writer.write(arena, .{
+            .arch = a,
+            .layout = self.layout,
+            .params = params,
+            .bn_mean = if (a.batch_norm) bn_mean else null,
+            .bn_var = if (a.batch_norm) bn_var else null,
+            .bn_batches = bn_batches,
+            .task_weights = s.task_weights,
+            .out_mean = out_mean,
+            .out_scale = out_scale,
+            .output_columns = s.output_columns,
+            .warmup_epochs = @intCast(s.warmup_epochs),
+            .init_lr = s.init_lr,
+            .max_lr = s.max_lr,
+            .final_lr = s.final_lr,
+        });
+    }
+
+    fn testModel(self: *Replicate, result: *ModelResult) !void {
+        const env = self.env;
+        const gpa = env.gpa;
+        const arena = env.arena;
+        const s = self.settings;
+        var diag: model_mod.Diagnostic = .{};
+        var m = model_mod.load(gpa, result.file, .{}, &diag) catch |err| {
+            env.log.print("zchemprop: internal error: the written model does not load: {s} ({t})\n", .{ diag.message(), err }) catch {};
+            return error.WrittenModelUnreadable;
+        };
+        defer m.deinit();
+        const rows = self.sets.@"test";
+        const width = m.outputSize();
+        const preds = try arena.alloc(f32, rows.len * width);
+        var ws: model_mod.Workspace = .{};
+        defer ws.deinit(gpa);
+        var bg = featurize.BatchGraph.init(m.d_v, m.d_e);
+        defer bg.deinit(gpa);
+        var lo: usize = 0;
+        while (lo < rows.len) : (lo += s.batch_size) {
+            const hi = @min(lo + s.batch_size, rows.len);
+            bg.clear();
+            for (rows[lo..hi]) |r| try bg.append(gpa, &self.data.graphs[r]);
+            try model_mod.predict(&m, gpa, &ws, &bg, preds[lo * width .. hi * width]);
+        }
+        result.test_preds = preds;
+        // Metrics on the raw targets, each task alone, then the mean.
+        const t = self.data.t;
+        const p64 = try gpa.alloc(f64, preds.len);
+        defer gpa.free(p64);
+        for (p64, preds) |*d, v| d.* = v;
+        const targets = try gpa.alloc(f32, rows.len * t);
+        defer gpa.free(targets);
+        for (rows, 0..) |r, i| @memcpy(targets[i * t ..][0..t], self.data.y[r * t ..][0..t]);
+        const data: metrics_mod.Data = .{ .preds = p64, .targets = targets, .n = rows.len, .t = t, .k = if (s.arch.task == .multiclass) s.arch.n_classes else 1 };
+        for (s.metrics, result.test_scores, result.test_task_scores) |mt, *score, *per| {
+            per.* = try arena.alloc(f64, t);
+            var sum: f64 = 0;
+            for (per.*, 0..) |*x, k| {
+                x.* = try metrics_mod.task(gpa, mt, data, k);
+                sum += x.*;
+            }
+            score.* = sum / @as(f64, @floatFromInt(t));
+        }
+    }
+
+    fn logEpoch(self: *Replicate, j: usize, row: EpochRow) !void {
+        const w = self.env.log;
+        try w.print("zchemprop: ", .{});
+        if (self.index > 0 or self.settings.ensemble_size > 1) try w.print("replicate {d} model {d} ", .{ self.index, j });
+        try w.print("epoch {d}: train_loss {d:.6}", .{ row.epoch, row.train_loss });
+        if (row.val_loss) |v| try w.print(" val_loss {d:.6}", .{v});
+        for (self.settings.metrics, row.metrics) |m, v| {
+            if (!std.math.isNan(v) or row.val_loss != null) try w.print(" val/{s} {d:.6}", .{ m.name(), v });
+        }
+        try w.print(" lr {e:.4}\n", .{row.lr});
+        try w.flush();
+    }
+};
+
+const testing = std.testing;
+
+test "learning rate schedule" {
+    // n_train 400, batch 64, 5 epochs: 7 steps per epoch, warmup 14,
+    // cooldown 21 (chemprop's values from a traced run).
+    const f = struct {
+        fn lr(s: usize) f64 {
+            return learningRate(s, 14, 21, 1e-4, 1e-3, 1e-4);
+        }
+    }.lr;
+    try testing.expectApproxEqRel(@as(f64, 1e-4), f(0), 1e-12);
+    try testing.expectApproxEqRel(@as(f64, 1.642857142857143e-4), f(1), 1e-12);
+    try testing.expectApproxEqRel(@as(f64, 1e-3), f(14), 1e-12);
+    try testing.expectApproxEqRel(@as(f64, 8.961505019466e-4), f(15), 1e-9);
+    try testing.expectApproxEqRel(@as(f64, 1.115884e-4), f(34), 1e-6);
+    try testing.expectApproxEqRel(@as(f64, 1e-4), f(35), 1e-12);
+}

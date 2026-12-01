@@ -13,6 +13,7 @@ const Model = model_mod.Model;
 const csv = zp.csv;
 const AtomMode = featurize.AtomMode;
 const MolGraph = featurize.MolGraph;
+const cli_train = @import("cli_train.zig");
 
 pub fn main(init: std.process.Init) void {
     const code = run(init) catch |err| {
@@ -26,6 +27,7 @@ const usage =
     \\usage: zchemprop COMMAND [OPTIONS]
     \\
     \\Commands:
+    \\  train        train chemprop v2 models (see zchemprop train --help)
     \\  predict      predictions of chemprop v2 models for the SMILES of a CSV file
     \\  fingerprint  learned representations (chemprop's `fingerprint`)
     \\  featurize    chemprop's molecule graphs as text (for testing)
@@ -61,7 +63,7 @@ const usage =
     \\
 ;
 
-const Command = enum { predict, fingerprint, featurize };
+const Command = enum { predict, fingerprint, featurize, train };
 
 const Options = struct {
     command: Command,
@@ -95,12 +97,12 @@ const unsupported_options = [_][]const u8{
 /// value and ignored.
 const ignored_options = [_][]const u8{ "--accelerator", "--devices", "--num-workers", "-n" };
 
-const Cli = struct {
+pub const Cli = struct {
     init: std.process.Init,
     stdout: *Io.Writer,
     stderr: *Io.Writer,
 
-    fn fail(self: *Cli, comptime fmt: []const u8, args: anytype) error{Usage} {
+    pub fn fail(self: *Cli, comptime fmt: []const u8, args: anytype) error{Usage} {
         self.stderr.print("zchemprop: " ++ fmt ++ "\n", args) catch {};
         return error.Usage;
     }
@@ -130,12 +132,14 @@ fn dispatch(cli: *Cli) !u8 {
         return if (args.len < 2) 2 else 0;
     }
     const command = std.meta.stringToEnum(Command, args[1]) orelse
-        return cli.fail("unknown command '{s}' (predict, fingerprint, featurize)", .{args[1]});
+        return cli.fail("unknown command '{s}' (train, predict, fingerprint, featurize)", .{args[1]});
+    if (command == .train) return cli_train.run(cli, args[2..]);
     var opts: Options = .{ .command = command };
     if (try parseArgs(cli, args[2..], &opts)) return 0;
     return switch (command) {
         .predict, .fingerprint => runModels(cli, &opts),
         .featurize => runFeaturize(cli, &opts),
+        .train => unreachable,
     };
 }
 
@@ -279,7 +283,7 @@ const Featurized = struct {
     errors: []?[]const u8,
 };
 
-fn featurizeAll(gpa: Allocator, pool: *zchem.parallel.Pool, smiles: []const []const u8, mode: AtomMode, mol_opts: featurize.MolOptions, arena: Allocator) !Featurized {
+pub fn featurizeAll(gpa: Allocator, pool: *zchem.parallel.Pool, smiles: []const []const u8, mode: AtomMode, mol_opts: featurize.MolOptions, arena: Allocator) !Featurized {
     const graphs = try arena.alloc(?MolGraph, smiles.len);
     const errors = try arena.alloc(?[]const u8, smiles.len);
     const Ctx = struct {
@@ -305,7 +309,7 @@ fn featurizeAll(gpa: Allocator, pool: *zchem.parallel.Pool, smiles: []const []co
     return .{ .graphs = graphs, .errors = errors };
 }
 
-fn freeGraphs(gpa: Allocator, f: Featurized) void {
+pub fn freeGraphs(gpa: Allocator, f: Featurized) void {
     for (f.graphs) |*g| if (g.*) |*gg| gg.deinit(gpa);
 }
 
@@ -386,7 +390,7 @@ fn runModel(gpa: Allocator, pool: *zchem.parallel.Pool, model: *const Model, f: 
     if (ctx.failed.load(.monotonic)) return error.OutOfMemory;
 }
 
-fn secondsSince(io: Io, start: Io.Clock.Timestamp) f64 {
+pub fn secondsSince(io: Io, start: Io.Clock.Timestamp) f64 {
     return @as(f64, @floatFromInt(start.untilNow(io).raw.nanoseconds)) / 1e9;
 }
 
@@ -463,7 +467,7 @@ fn runModels(cli: *Cli, o: *Options) !u8 {
     switch (o.command) {
         .predict => try writePredictions(cli, o, &input, models, values),
         .fingerprint => try writeFingerprints(cli, o, values, widths),
-        .featurize => unreachable,
+        .featurize, .train => unreachable,
     }
     if (o.timing) try cli.stderr.print("zchemprop: writing {d:.3} s\n", .{secondsSince(io, t2)});
     return 0;
@@ -473,7 +477,7 @@ fn runModels(cli: *Cli, o: *Options) !u8 {
 
 /// The shortest text that reads back as the same f32 (empty for NaN, which
 /// marks a skipped molecule).
-fn writeFloat(w: *Io.Writer, x: f32) !void {
+pub fn writeFloat(w: *Io.Writer, x: f32) !void {
     if (std.math.isNan(x)) return;
     const ax = @abs(x);
     if (x == 0 or (ax >= 1e-4 and ax < 1e16)) return w.print("{d}", .{x});
@@ -493,17 +497,17 @@ fn withStemSuffix(arena: Allocator, path: []const u8, insert: []const u8) ![]con
     return std.fmt.allocPrint(arena, "{s}{s}", .{ path, insert });
 }
 
-const OutputFile = struct {
+pub const OutputFile = struct {
     file: Io.File = undefined,
     buf: [64 * 1024]u8 = undefined,
     writer: Io.File.Writer = undefined,
 
-    fn create(self: *OutputFile, cli: *Cli, path: []const u8) !void {
+    pub fn create(self: *OutputFile, cli: *Cli, path: []const u8) !void {
         self.file = Io.Dir.cwd().createFile(cli.init.io, path, .{}) catch |err| return cli.fail("cannot create '{s}': {t}", .{ path, err });
         self.writer = .init(self.file, cli.init.io, &self.buf);
     }
 
-    fn finish(self: *OutputFile, cli: *Cli) !void {
+    pub fn finish(self: *OutputFile, cli: *Cli) !void {
         try self.writer.interface.flush();
         self.file.close(cli.init.io);
     }
@@ -601,7 +605,7 @@ fn writeValueCells(w: *Io.Writer, m: *const Model, row: []const f32, raw: bool, 
 }
 
 /// Python's `f"{x:.6e}"`.
-fn writeSci6(w: *Io.Writer, x: f32) !void {
+pub fn writeSci6(w: *Io.Writer, x: f32) !void {
     var buf: [64]u8 = undefined;
     const s = std.fmt.bufPrint(&buf, "{e:.6}", .{@as(f64, x)}) catch unreachable;
     const e = std.mem.indexOfScalar(u8, s, 'e') orelse return w.writeAll(s);
@@ -765,4 +769,8 @@ test "number formats" {
     var w2: Io.Writer = .fixed(&buf);
     try writeFloat(&w2, 0.12011);
     try std.testing.expectEqualStrings("0.12011", w2.buffered());
+}
+
+test {
+    _ = cli_train;
 }

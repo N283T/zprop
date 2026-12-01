@@ -31,6 +31,14 @@ pub fn build(b: *std.Build) void {
     run.addPassthruArgs();
     b.step("run", "Run zchemprop").dependOn(&run.step);
 
+    const bench = b.addExecutable(.{
+        .name = "bench-gemm",
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/bench_gemm.zig"), .target = target, .optimize = optimize }),
+    });
+    const run_bench = b.addRunArtifact(bench);
+    run_bench.addPassthruArgs();
+    b.step("bench-gemm", "Time the matrix products of a training step").dependOn(&run_bench.step);
+
     const test_filters = b.option([]const []const u8, "test-filter", "Run only the tests whose names contain this text") orelse &.{};
     const test_step = b.step("test", "Run the unit tests and the fixture tests");
     const lib_tests = b.addTest(.{ .root_module = lib, .filters = test_filters });
@@ -49,6 +57,20 @@ pub fn build(b: *std.Build) void {
         .filters = test_filters,
     });
     test_step.dependOn(&b.addRunArtifact(fixture_tests).step);
+    // Training against chemprop's traces in tests/fixtures/training.
+    const training_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/training.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "zchem", .module = zchem },
+                .{ .name = "zchemprop", .module = lib },
+            },
+        }),
+        .filters = test_filters,
+    });
+    test_step.dependOn(&b.addRunArtifact(training_tests).step);
     const cli_tests = b.addTest(.{ .root_module = exe.root_module, .filters = test_filters });
     test_step.dependOn(&b.addRunArtifact(cli_tests).step);
 }

@@ -1,11 +1,13 @@
 //! Dense row-major f32 matrices and the primitives of the forward pass.
 //!
-//! Every operation is a plain function of explicit inputs and outputs, so
-//! that the backward passes of a later training stage can be written next
-//! to them (no autograd, no hidden state).
+//! Every operation is a plain function of explicit inputs and outputs (no
+//! autograd, no hidden state). The matrix products are `gemm.zig`'s, the
+//! same as training's (`net.zig`), so a model gives the same bits in
+//! training's evaluation and in `predict`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const gemm = @import("gemm.zig");
 
 /// A row-major view: `data.len == rows * cols`. Does not own its memory.
 pub const Matrix = struct {
@@ -48,99 +50,41 @@ pub const Buffer = struct {
     }
 };
 
-const vlen = std.simd.suggestVectorLength(f32) orelse 4;
-const Vec = @Vector(vlen, f32);
-
-/// `c = a * b (+ bias on every row)`: `a` is `n x k`, `b` is `k x m`, `c`
-/// is `n x m`. Each output is accumulated over `k` in order.
-pub fn matmul(c: Matrix, a: Matrix, b: Matrix, bias: ?[]const f32) void {
-    std.debug.assert(a.cols == b.rows and c.rows == a.rows and c.cols == b.cols);
-    if (bias) |bb| std.debug.assert(bb.len == c.cols);
-    const n = a.rows;
-    const m = b.cols;
-    var i: usize = 0;
-    while (i < n) : (i += 4) {
-        const rows = @min(4, n - i);
-        var j: usize = 0;
-        while (j + 4 * vlen <= m) : (j += 4 * vlen) block(4, c, a, b, bias, i, rows, j);
-        while (j + vlen <= m) : (j += vlen) block(1, c, a, b, bias, i, rows, j);
-        while (j < m) : (j += 1) {
-            for (0..rows) |r| {
-                const ar = a.constRow(i + r);
-                var s: f32 = if (bias) |bb| bb[j] else 0;
-                for (ar, 0..) |x, k| s += x * b.data[k * m + j];
-                c.data[(i + r) * m + j] = s;
-            }
-        }
-    }
-}
-
-/// Four rows (some of them repeats when `rows < 4`) by `nv` vectors of
-/// columns starting at `j`.
-inline fn block(comptime nv: usize, c: Matrix, a: Matrix, b: Matrix, bias: ?[]const f32, i: usize, rows: usize, j: usize) void {
-    const m = b.cols;
-    const kk = a.cols;
-    var ap: [4][*]const f32 = undefined;
-    inline for (0..4) |r| ap[r] = a.data.ptr + (i + @min(r, rows - 1)) * kk;
-    var acc: [4][nv]Vec = undefined;
-    inline for (0..nv) |v| {
-        const init: Vec = if (bias) |bb| bb[j + v * vlen ..][0..vlen].* else @splat(0);
-        inline for (0..4) |r| acc[r][v] = init;
-    }
-    var bp = b.data.ptr + j;
-    for (0..kk) |k| {
-        var bv: [nv]Vec = undefined;
-        inline for (0..nv) |v| bv[v] = bp[v * vlen ..][0..vlen].*;
-        inline for (0..4) |r| {
-            const s: Vec = @splat(ap[r][k]);
-            inline for (0..nv) |v| acc[r][v] = @mulAdd(Vec, s, bv[v], acc[r][v]);
-        }
-        bp += m;
-    }
-    inline for (0..4) |r| {
-        if (r < rows) {
-            inline for (0..nv) |v| c.data[(i + r) * m + j + v * vlen ..][0..vlen].* = acc[r][v];
-        }
-    }
-}
-
-/// `out = transpose(x)`.
-pub fn transpose(out: Matrix, x: Matrix) void {
-    std.debug.assert(out.rows == x.cols and out.cols == x.rows);
-    for (0..x.rows) |i| for (0..x.cols) |j| {
-        out.data[j * out.cols + i] = x.data[i * x.cols + j];
-    };
+/// `c = a * b (+ bias on every row)` for a row-major `a` (`n x k`) and
+/// `b` (`k x m`): `gemm.zig`'s product, single-threaded, with a workspace of
+/// its own (for tests and one-off products).
+pub fn matmul(gpa: Allocator, c: Matrix, a: Matrix, b: Matrix, bias: ?[]const f32) Allocator.Error!void {
+    var ws = try gemm.Workspace(f32).init(gpa, 1);
+    defer ws.deinit();
+    try gemm.gemm(f32, null, &ws, .of(c.data, c.rows, c.cols), .of(a.data, a.rows, a.cols), .of(b.data, b.rows, b.cols), .zero, bias);
 }
 
 /// A fully connected layer as torch's `nn.Linear`: `weight` is
-/// `out x in`, `y = x * weight^T + bias`. `weight_t` is the transposed copy
-/// the forward kernel reads.
+/// `out x in`, `y = x * weight^T + bias`.
 pub const Linear = struct {
     in_features: usize,
     out_features: usize,
     weight: []f32,
-    weight_t: []f32,
     bias: ?[]f32,
 
     /// Takes ownership of `weight` and `bias`.
     pub fn init(gpa: Allocator, in_features: usize, out_features: usize, weight: []f32, bias: ?[]f32) Allocator.Error!Linear {
+        _ = gpa;
         std.debug.assert(weight.len == in_features * out_features);
         if (bias) |b| std.debug.assert(b.len == out_features);
-        const wt = try gpa.alloc(f32, weight.len);
-        transpose(Matrix.init(wt, in_features, out_features), Matrix.init(weight, out_features, in_features));
-        return .{ .in_features = in_features, .out_features = out_features, .weight = weight, .weight_t = wt, .bias = bias };
+        return .{ .in_features = in_features, .out_features = out_features, .weight = weight, .bias = bias };
     }
 
     pub fn deinit(self: *Linear, gpa: Allocator) void {
         gpa.free(self.weight);
-        gpa.free(self.weight_t);
         if (self.bias) |b| gpa.free(b);
         self.* = undefined;
     }
 
-    pub fn forward(self: *const Linear, y: Matrix, x: Matrix) void {
+    /// `y = x weight^T + bias`, the same product (and bits) as training's.
+    pub fn forward(self: *const Linear, ws: *gemm.Workspace(f32), y: Matrix, x: Matrix) Allocator.Error!void {
         std.debug.assert(x.cols == self.in_features and y.cols == self.out_features);
-        matmul(y, x, Matrix.init(self.weight_t, self.in_features, self.out_features), self.bias);
+        try gemm.gemm(f32, null, ws, .of(y.data, y.rows, y.cols), .of(x.data, x.rows, x.cols), .transposeOf(self.weight, self.out_features, self.in_features), .zero, self.bias);
     }
 };
 
@@ -216,7 +160,7 @@ pub fn softmax(x: []f32) void {
 
 const testing = std.testing;
 
-test "matmul against the naive product" {
+test "matmul against the f64 product" {
     const gpa = testing.allocator;
     var prng: std.Random.DefaultPrng = .init(1);
     const r = prng.random();
@@ -233,7 +177,7 @@ test "matmul against the naive product" {
         for (a) |*v| v.* = r.float(f32) - 0.5;
         for (b) |*v| v.* = r.float(f32) - 0.5;
         for (bias) |*v| v.* = r.float(f32) - 0.5;
-        matmul(Matrix.init(c, n, m), Matrix.init(a, n, k), Matrix.init(b, k, m), bias);
+        try matmul(gpa, Matrix.init(c, n, m), Matrix.init(a, n, k), Matrix.init(b, k, m), bias);
         for (0..n) |i| for (0..m) |j| {
             var s: f64 = bias[j];
             for (0..k) |t| s += @as(f64, a[i * k + t]) * b[t * m + j];
