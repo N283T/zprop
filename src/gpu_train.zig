@@ -255,14 +255,33 @@ pub const Enc = struct {
         self.sumGroups(out, out_index, parts, groups, groups, 1, false, accumulate);
     }
 
+    /// The gradient norm of `in` (n values) into `norm` (4 floats): [1]
+    /// the largest |x|, [2] and [3] its power-of-two scale and unscale,
+    /// [0] the sum of the squares of the scaled values (`norm = sqrt([0]) *
+    /// [3]`); see `norm_scale` in the shaders.
+    pub fn normSquared(self: Enc, norm: Buffer, in: Buffer, n: usize, parts: Buffer) void {
+        const groups = @max(1, (n + sum_chunk - 1) / sum_chunk);
+        self.reduce(.max_abs_partials, parts, 0, in, n, sum_chunk, groups, 0, false, null);
+        self.reduce(.max_abs_partials, norm, 1, parts, groups, groups, 1, 0, false, null);
+        self.ctx.setBuf(norm, 0, 0);
+        self.ctx.dispatch1(.norm_scale, 1);
+        self.reduce(.sum_partials, parts, 0, in, n, sum_chunk, groups, 2, false, norm);
+        self.reduce(.sum_partials, norm, 0, parts, groups, groups, 1, 0, false, null);
+    }
+
     fn sumGroups(self: Enc, out: Buffer, out_index: usize, in: Buffer, n: usize, chunk: usize, groups: usize, square: bool, accumulate: bool) void {
+        self.reduce(.sum_partials, out, out_index, in, n, chunk, groups, @intFromBool(square), accumulate, null);
+    }
+
+    fn reduce(self: Enc, k: gpu.Kernel, out: Buffer, out_index: usize, in: Buffer, n: usize, chunk: usize, groups: usize, square: u32, accumulate: bool, scale: ?Buffer) void {
         self.ctx.setBuf(out, 0, 0);
         self.ctx.setBuf(in, 0, 1);
-        self.ctx.setVal(SumParts{ .n = u(n), .chunk = u(@max(chunk, 1)), .out_index = u(out_index), .square = @intFromBool(square), .accumulate = @intFromBool(accumulate) }, 2);
+        self.ctx.setVal(SumParts{ .n = u(n), .chunk = u(@max(chunk, 1)), .out_index = u(out_index), .square = square, .accumulate = @intFromBool(accumulate) }, 2);
+        if (k == .sum_partials) self.ctx.setBuf(scale orelse in, 0, 3);
         const e = self.ctx.encoder();
-        e.setPipeline(self.ctx.pipeline(.sum_partials));
+        e.setPipeline(self.ctx.pipeline(k));
         e.dispatchGroups(.{ .width = groups }, .{ .width = 256 });
-        self.ctx.dispatched(.sum_partials);
+        self.ctx.dispatched(k);
     }
 };
 
@@ -457,7 +476,7 @@ pub const Trainer = struct {
         self.prelu_slots = try mk(ctx, &made, gpa, f32, a.depth + n_layers + 2);
         self.loss_parts = try mk(ctx, &made, gpa, f32, nm * a.n_tasks);
         self.loss_slots = try mk(ctx, &made, gpa, f32, @max(steps, 1));
-        self.norm_sq = try mk(ctx, &made, gpa, f32, 1);
+        self.norm_sq = try mk(ctx, &made, gpa, f32, 4);
         made.clearRetainingCapacity();
         return self;
     }
@@ -910,7 +929,7 @@ pub const Trainer = struct {
     pub fn optimizer(self: *Self, k: u64, lr: f64, clip: ?f64) void {
         const ctx = self.ctx;
         const n = self.layout.total;
-        if (clip != null) self.enc().sum(self.norm_sq, 0, self.grad, n, self.sum_parts, true, false);
+        if (clip != null) self.enc().normSquared(self.norm_sq, self.grad, n, self.sum_parts);
         const beta1: f64 = 0.9;
         const beta2: f64 = 0.999;
         const kf: f64 = @floatFromInt(k);

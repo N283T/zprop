@@ -250,6 +250,8 @@ kernel void colsum(device float *out [[buffer(0)]], device const float *m [[buff
     }
 }
 
+// square: 0 the values, 1 their squares, 2 the squares of the values
+// times scale[2] (an exact power of two, `norm_scale`).
 struct SumParts { uint n; uint chunk; uint out_index; uint square; uint accumulate; };
 
 // Threadgroup g (256 threads) sums in[g * chunk ..][0 .. chunk] (squares
@@ -257,14 +259,16 @@ struct SumParts { uint n; uint chunk; uint out_index; uint square; uint accumula
 // t + 256, ... of the chunk in order, then the 256 sums are added as a
 // fixed tree. A second call over the partials gives the total.
 kernel void sum_partials(device float *out [[buffer(0)]], device const float *in [[buffer(1)]],
-                         constant SumParts &p [[buffer(2)]], uint g [[threadgroup_position_in_grid]],
+                         constant SumParts &p [[buffer(2)]], device const float *scale [[buffer(3)]],
+                         uint g [[threadgroup_position_in_grid]],
                          uint t [[thread_position_in_threadgroup]]) {
     threadgroup float part[256];
     const ulong lo = (ulong)g * p.chunk;
     const ulong hi = min((ulong)p.n, lo + p.chunk);
+    const float sc = p.square == 2 ? scale[2] : 1.0f;
     float s = 0.0f;
     for (ulong i = lo + t; i < hi; i += 256) {
-        const float v = in[i];
+        const float v = in[i] * sc;
         s += p.square ? v * v : v;
     }
     part[t] = s;
@@ -273,6 +277,42 @@ kernel void sum_partials(device float *out [[buffer(0)]], device const float *in
         if (t < stride) part[t] = part[t] + part[t + stride];
     }
     if (t == 0) out[p.out_index + g] = p.accumulate ? out[p.out_index + g] + part[0] : part[0];
+}
+
+// out[out_index + g] = the largest |x| of in[g * chunk ..][0 .. chunk]
+// (NaN ignored; a maximum is the same in any order). Two calls, as
+// `sum_partials`, give the largest of all.
+kernel void max_abs_partials(device float *out [[buffer(0)]], device const float *in [[buffer(1)]],
+                             constant SumParts &p [[buffer(2)]], uint g [[threadgroup_position_in_grid]],
+                             uint t [[thread_position_in_threadgroup]]) {
+    threadgroup float part[256];
+    const ulong lo = (ulong)g * p.chunk;
+    const ulong hi = min((ulong)p.n, lo + p.chunk);
+    float m = 0.0f;
+    for (ulong i = lo + t; i < hi; i += 256) {
+        const float a = fabs(in[i]);
+        if (a > m) m = a;
+    }
+    part[t] = m;
+    for (uint stride = 128; stride > 0; stride /= 2) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (t < stride && part[t + stride] > part[t]) part[t] = part[t + stride];
+    }
+    if (t == 0) out[p.out_index + g] = part[0];
+}
+
+// The gradient norm's scale: from norm[1] = the largest |g|, norm[2] =
+// 2^-e and norm[3] = 2^e with the largest |g| in [2^(e-1), 2^e) (1 and 1
+// when it is 0 or not finite). Squares of g * 2^-e cannot overflow; for
+// gradients whose squares fit in float32 the scaled sum is the unscaled
+// sum times 2^-2e exactly, so the norm has the same bits as without.
+kernel void norm_scale(device float *norm [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    if (i != 0) return;
+    const float m = norm[1];
+    int e = 0;
+    if (isfinite(m) && m > 0.0f) frexp(m, e);
+    norm[2] = ldexp(1.0f, -e);
+    norm[3] = ldexp(1.0f, e);
 }
 
 // --- batch normalization ---------------------------------------------------------
@@ -414,16 +454,21 @@ struct Adam {
 };
 
 // torch's Adam (see train.adamStep); with clipping, the gradient is first
-// scaled by min(1, clip / (norm + 1e-6)), norm = sqrt(norm_sq[0]).
+// scaled by min(1, clip / (norm + 1e-6)), norm = sqrt(norm[0]) * norm[3]
+// (`norm_scale`). As on the CPU (train.clipGradients): a NaN norm (a NaN
+// gradient) leaves the gradient unscaled, an infinite norm scales it by 0
+// (an infinite element becomes NaN); either way the weights become NaN and
+// the run stops at the end of the epoch on its non-finite loss.
 kernel void adam(device float *params [[buffer(0)]], device const float *grad [[buffer(1)]],
                  device float *m [[buffer(2)]], device float *v [[buffer(3)]],
-                 device const float *norm_sq [[buffer(4)]], constant Adam &p [[buffer(5)]],
+                 device const float *norm [[buffer(4)]], constant Adam &p [[buffer(5)]],
                  uint i [[thread_position_in_grid]]) {
     if (i >= p.n) return;
     float g = grad[i];
     if (p.has_clip) {
-        const float norm = sqrt(norm_sq[0]);
-        g = g * min(1.0f, p.clip / (norm + 1e-6f));
+        const float nrm = sqrt(norm[0]) * norm[3];
+        const float coef = isnan(nrm) ? 1.0f : min(1.0f, p.clip / (nrm + 1e-6f));
+        g = g * coef;
     }
     const float mm = fma(p.w1, g - m[i], m[i]);
     m[i] = mm;

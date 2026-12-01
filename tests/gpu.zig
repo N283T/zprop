@@ -33,6 +33,7 @@ const gpu = zp.gpu;
 const gpu_train = zp.gpu_train;
 const loss_mod = zp.loss;
 const rng = zp.rng;
+const train = zp.train;
 const Allocator = std.mem.Allocator;
 
 const factor = 8.0;
@@ -447,5 +448,108 @@ test "GPU gradients, outputs and losses against the CPU's (f64 reference)" {
             }
         }.at;
         std.debug.print("{d} comparisons; relative error of a tensor, median / 90% / 99% / max:\n  gpu     {e:.2} {e:.2} {e:.2} {e:.2}\n  cpu f32 {e:.2} {e:.2} {e:.2} {e:.2}\n  largest gpu / cpu ratio {d:.2}\n", .{ stats.count, q(stats.gpu_errs.items, 0.5), q(stats.gpu_errs.items, 0.9), q(stats.gpu_errs.items, 0.99), stats.gpu_errs.items[stats.gpu_errs.items.len - 1], q(stats.cpu_errs.items, 0.5), q(stats.cpu_errs.items, 0.9), q(stats.cpu_errs.items, 0.99), stats.cpu_errs.items[stats.cpu_errs.items.len - 1], stats.worst_ratio });
+    }
+}
+
+fn openGpu(gpa: Allocator) !*gpu.Context {
+    var diag: gpu.Diag = .{};
+    return gpu.Context.init(gpa, &diag) catch |err| {
+        if (err == error.MetalUnavailable) return error.SkipZigTest;
+        std.debug.print("{s}\n", .{diag.message()});
+        return err;
+    };
+}
+
+/// Relative difference of two vectors (as `relErr`, against f32 values).
+fn relDiff(a: []const f32, b: []const f32) f64 {
+    var d: f64 = 0;
+    var n: f64 = 0;
+    for (a, b) |x, y| {
+        d += (@as(f64, x) - y) * (@as(f64, x) - y);
+        n += @as(f64, y) * y;
+    }
+    return @sqrt(d / @max(n, 1e-300));
+}
+
+test "GPU gradient clipping and Adam against the CPU, gradients from 1e-20 to 1e30 and non-finite" {
+    const gpa = std.testing.allocator;
+    const ctx = try openGpu(gpa);
+    defer ctx.deinit();
+    // About 115,000 parameters: several reduction chunks.
+    const a: net.Arch = .{ .d_v = 72, .d_e = 14, .d_h = 200, .depth = 2, .ffn_hidden = &.{}, .task = .regression, .n_tasks = 1 };
+    var layout = try net.Layout.init(gpa, a);
+    defer layout.deinit(gpa);
+    const n = layout.total;
+    const bounds: gpu_train.Bounds = .{ .atoms = 4, .edges = 4, .mols = 2 };
+    var tr = try gpu_train.Trainer.init(ctx, gpa, a, layout, bounds, 1, &.{1});
+    defer tr.deinit();
+    const bufs = try gpa.alloc(f32, 8 * n);
+    defer gpa.free(bufs);
+    const g = bufs[0..n];
+    const p0 = bufs[n .. 2 * n];
+    const m0 = bufs[2 * n .. 3 * n];
+    const v0 = bufs[3 * n .. 4 * n];
+    const p_cpu = bufs[4 * n .. 5 * n];
+    const m_cpu = bufs[5 * n .. 6 * n];
+    const v_cpu = bufs[6 * n .. 7 * n];
+    const p_gpu = bufs[7 * n .. 8 * n];
+    var prng: std.Random.DefaultPrng = .init(11);
+    const r = prng.random();
+    const zeros: [200]f32 = @splat(0);
+    const ones: [200]f32 = @splat(1);
+    for ([_]f64{ 1e-20, 1, 1e20, 1e30, std.math.inf(f64), std.math.nan(f64) }) |scale| {
+        for (g, p0, m0, v0) |*x, *p, *mm, *vv| {
+            x.* = @floatCast(r.floatNorm(f64) * (if (std.math.isFinite(scale)) scale else 1));
+            p.* = r.float(f32) - 0.5;
+            mm.* = (r.float(f32) - 0.5) * 1e-3;
+            vv.* = r.float(f32) * 1e-6;
+        }
+        if (!std.math.isFinite(scale)) g[n / 3] = @floatCast(scale);
+        // CPU: clipGradients (f64 norm), then adamStep.
+        const gc = try gpa.dupe(f32, g);
+        defer gpa.free(gc);
+        const norm_cpu = train.clipGradients(gc, 1.0);
+        @memcpy(p_cpu, p0);
+        @memcpy(m_cpu, m0);
+        @memcpy(v_cpu, v0);
+        train.adamStep(p_cpu, gc, m_cpu, v_cpu, 3, 1e-3);
+        // GPU: the norm alone, then the optimizer step.
+        try tr.setParams(p0, &zeros, &ones);
+        @memcpy(tr.m1.slice(f32)[0..n], m0);
+        @memcpy(tr.m2.slice(f32)[0..n], v0);
+        @memcpy(tr.grad.slice(f32)[0..n], g);
+        try ctx.begin();
+        tr.optimizer(3, 1e-3, 1.0);
+        try ctx.commit();
+        try ctx.drain();
+        const nb = tr.norm_sq.slice(f32);
+        const norm_gpu = @sqrt(@as(f64, nb[0])) * nb[3];
+        if (scale == 1) {
+            // Ordinary gradients: the same bits as the unscaled f32 sum of
+            // squares (the scaling is by an exact power of two).
+            const plain = (gpu_train.Enc{ .ctx = ctx });
+            try ctx.begin();
+            plain.sum(tr.loss_slots, 0, tr.grad, n, tr.sum_parts, true, false);
+            try ctx.commit();
+            try ctx.drain();
+            const unscaled = tr.loss_slots.slice(f32)[0];
+            try std.testing.expectEqual(@sqrt(unscaled), @sqrt(nb[0]) * nb[3]);
+        }
+        @memcpy(p_gpu, tr.params.slice(f32)[0..n]);
+        if (std.math.isFinite(scale)) {
+            // f32 sums of 115,000 squares in another order: about
+            // sqrt(n) * 2^-24 ~ 2e-5 relative at worst; observed far less.
+            const rel = @abs(norm_gpu - norm_cpu) / norm_cpu;
+            if (zp.metal.enabled and std.c.getenv("ZCHEMPROP_GPU_REPORT") != null)
+                std.debug.print("clipping, gradients ~{e}: norm rel diff {e:.2}, weights rel diff {e:.2}\n", .{ scale, rel, relDiff(p_gpu, p_cpu) });
+            try std.testing.expect(rel < 1e-5);
+            // The clipping coefficient then differs by the same; Adam's
+            // step is a few f32 operations per element.
+            try std.testing.expect(relDiff(p_gpu, p_cpu) < 1e-6);
+        } else {
+            // Non-finite gradient: the same NaN elements on both sides.
+            try std.testing.expectEqual(std.math.isNan(norm_cpu), std.math.isNan(norm_gpu));
+            for (p_gpu, p_cpu) |x, y| try std.testing.expectEqual(std.math.isNan(y), std.math.isNan(x));
+        }
     }
 }

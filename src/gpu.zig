@@ -91,6 +91,8 @@ pub const Kernel = enum {
     bn_bwd,
     loss_fwd,
     sum_partials,
+    max_abs_partials,
+    norm_scale,
     adam,
     attentive_weights,
     attentive_sum,
