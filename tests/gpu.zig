@@ -553,3 +553,158 @@ test "GPU gradient clipping and Adam against the CPU, gradients from 1e-20 to 1e
         }
     }
 }
+
+/// `steps` training steps (forward, loss, backward, clipping, Adam) on the
+/// CPU from `p` (f32, the exact track's arithmetic), each on its own batch.
+/// Returns the loss of every step (NaN without targets) and leaves the
+/// weights in `p`, the batch-norm state in `bn`.
+fn cpuSteps(gpa: Allocator, a: net.Arch, layout: net.Layout, batches: []Batch, p: []f32, bn: *net.BnState(f32), tw: []const f32, clip: ?f64, losses: []f64) !void {
+    var cache = try net.Cache(f32).init(gpa, a, 1);
+    defer cache.deinit();
+    const nn: net.Net(f32) = .{ .arch = a, .layout = layout, .team = null };
+    const grad = try gpa.alloc(f32, layout.total);
+    defer gpa.free(grad);
+    const m = try gpa.alloc(f32, layout.total);
+    defer gpa.free(m);
+    const v = try gpa.alloc(f32, layout.total);
+    defer gpa.free(v);
+    @memset(m, 0);
+    @memset(v, 0);
+    const drop = rng.Dropout.init(99);
+    for (batches, losses, 0..) |*b, *ls, k| {
+        const g = b.graph();
+        const opt: net.Net(f32).Options = .{ .mode = .train, .dropout = if (a.dropout > 0) drop.at(k, 0) else null };
+        const out = try nn.forward(p, bn, g, &cache, opt);
+        const d = try gpa.alloc(f32, out.len);
+        defer gpa.free(d);
+        const s = loss_mod.compute(f32, loss_mod.Kind.forTask(a.task), out, b.y, b.w, tw, a.n_classes, d);
+        ls.* = s.value();
+        try nn.backward(p, grad, g, &cache, d, opt);
+        if (clip) |c| _ = train.clipGradients(grad, c);
+        train.adamStep(p, grad, m, v, k + 1, 1e-3);
+    }
+}
+
+fn gpuSteps(gpa: Allocator, ctx: *gpu.Context, a: net.Arch, layout: net.Layout, batches: []Batch, p: []f32, bn_mean: []f32, bn_var: []f32, tw: []const f32, clip: ?f64, losses: []f64) !void {
+    var atoms: std.ArrayList(usize) = .empty;
+    defer atoms.deinit(gpa);
+    var edges: std.ArrayList(usize) = .empty;
+    defer edges.deinit(gpa);
+    var most: usize = 1;
+    for (batches) |*b| {
+        most = @max(most, b.n_mols);
+        // A batch as one "molecule" of its totals: the bound of a batch.
+        try atoms.append(gpa, b.batch.len);
+        try edges.append(gpa, b.src.len);
+    }
+    const bounds: gpu_train.Bounds = .{ .atoms = @max(1, std.mem.max(usize, atoms.items)), .edges = @max(1, std.mem.max(usize, edges.items)), .mols = most };
+    var tr = try gpu_train.Trainer.init(ctx, gpa, a, layout, bounds, batches.len, tw);
+    defer tr.deinit();
+    try tr.setParams(p, bn_mean, bn_var);
+    try tr.resetOptimizer();
+    const drop = rng.Dropout.init(99);
+    for (batches, 0..) |*b, k| {
+        try ctx.drain();
+        try tr.upload(0, b.graph(), b.y, b.w);
+        var count: usize = 0;
+        for (b.y) |y| count += @intFromBool(!std.math.isNan(y));
+        try ctx.begin();
+        try tr.forward(0, .train, if (a.dropout > 0) drop.at(k, 0) else null);
+        tr.loss(0, count, k);
+        try tr.backward(0);
+        tr.optimizer(k + 1, 1e-3, clip);
+        try ctx.commit();
+        try ctx.drain();
+        losses[k] = if (count > 0) @as(f64, tr.loss_slots.slice(f32)[k]) / @as(f64, @floatFromInt(count)) else std.math.nan(f64);
+    }
+    try tr.readParams(p, bn_mean, bn_var);
+}
+
+test "GPU training steps (Adam, clipping, batch norm, a batch without targets) against the CPU" {
+    const gpa = std.testing.allocator;
+    const ctx = try openGpu(gpa);
+    defer ctx.deinit();
+    const report = zp.metal.enabled and std.c.getenv("ZCHEMPROP_GPU_REPORT") != null;
+    const base: net.Arch = .{ .d_v = 72, .d_e = 14, .d_h = 48, .depth = 3, .ffn_hidden = &.{32}, .task = .regression, .n_tasks = 2 };
+    var bn_arch = base;
+    bn_arch.batch_norm = true;
+    var drop_arch = base;
+    drop_arch.dropout = 0.2;
+    drop_arch.activation = .prelu;
+    var cls_arch = base;
+    cls_arch.task = .classification;
+    cls_arch.undirected = true;
+    cls_arch.message_bias = true;
+    const Run = struct { name: []const u8, a: net.Arch, clip: ?f64 };
+    const runs = [_]Run{
+        .{ .name = "default, clip 1", .a = base, .clip = 1.0 },
+        .{ .name = "batch norm, clip 0.05", .a = bn_arch, .clip = 0.05 },
+        .{ .name = "dropout + prelu", .a = drop_arch, .clip = null },
+        .{ .name = "classification, undirected, bias", .a = cls_arch, .clip = 0.5 },
+    };
+    const n_steps = 6;
+    for (runs) |run| {
+        const a = run.a;
+        var prng: std.Random.DefaultPrng = .init(5);
+        const r = prng.random();
+        var batches: [n_steps]Batch = undefined;
+        for (&batches, 0..) |*b, k| {
+            // Step 3 has no target at all (gradient 0, the step still taken).
+            b.* = try Batch.init(gpa, r, &sizes_small, a, if (k == 3) 1.0 else 0.2, true);
+        }
+        defer for (&batches) |*b| b.deinit(gpa);
+        var layout = try net.Layout.init(gpa, a);
+        defer layout.deinit(gpa);
+        const tw = [_]f32{ 1, 0.5 };
+        const init_p = try gpa.alloc(f32, layout.total);
+        defer gpa.free(init_p);
+        net.initParams(a, layout, init_p, 3);
+        if (layout.prelu) |o| init_p[o] = 0.25;
+        // CPU, CPU from a start one ulp away (the calibration), GPU.
+        const pc = try gpa.dupe(f32, init_p);
+        defer gpa.free(pc);
+        const pu = try gpa.dupe(f32, init_p);
+        defer gpa.free(pu);
+        for (pu, 0..) |*x, i| x.* = if (i % 2 == 0) std.math.nextAfter(f32, x.*, std.math.inf(f32)) else std.math.nextAfter(f32, x.*, -std.math.inf(f32));
+        const pg = try gpa.dupe(f32, init_p);
+        defer gpa.free(pg);
+        var means: [3][48]f32 = undefined;
+        var vars: [3][48]f32 = undefined;
+        for (&means, &vars) |*mm, *vv| {
+            @memset(mm, 0);
+            @memset(vv, 1);
+        }
+        var lc: [n_steps]f64 = undefined;
+        var lu: [n_steps]f64 = undefined;
+        var lg: [n_steps]f64 = undefined;
+        var bnc: net.BnState(f32) = .{ .mean = &means[0], .variance = &vars[0] };
+        var bnu: net.BnState(f32) = .{ .mean = &means[1], .variance = &vars[1] };
+        try cpuSteps(gpa, a, layout, &batches, pc, &bnc, &tw, run.clip, &lc);
+        try cpuSteps(gpa, a, layout, &batches, pu, &bnu, &tw, run.clip, &lu);
+        try gpuSteps(gpa, ctx, a, layout, &batches, pg, &means[2], &vars[2], &tw, run.clip, &lg);
+        // Losses, step by step: NaN exactly where there is no target.
+        for (lc, lu, lg, 0..) |c, uu, g, k| {
+            try std.testing.expectEqual(std.math.isNan(c), std.math.isNan(g));
+            if (std.math.isNan(c)) continue;
+            const dev_g = @abs(g - c) / @abs(c);
+            const dev_u = @abs(uu - c) / @abs(c);
+            if (report) std.debug.print("{s:<34} step {d} loss  gpu {e:>9.2}  one-ulp cpu {e:>9.2}\n", .{ run.name, k, dev_g, dev_u });
+            try std.testing.expect(dev_g <= 8 * dev_u + 1e-6);
+        }
+        // Weights after the steps (relative to how far they moved).
+        var dg: f64 = 0;
+        var du: f64 = 0;
+        var moved: f64 = 0;
+        for (pc, pu, pg, init_p) |c, uu, g, s0| {
+            dg = @max(dg, @abs(@as(f64, g) - c));
+            du = @max(du, @abs(@as(f64, uu) - c));
+            moved = @max(moved, @abs(@as(f64, c) - s0));
+        }
+        if (report) std.debug.print("{s:<34} weights   gpu {e:>9.2}  one-ulp cpu {e:>9.2}  (of the largest move {e:.2})\n", .{ run.name, dg / moved, du / moved, moved });
+        try std.testing.expect(dg / moved <= 8 * (du / moved) + 1e-5);
+        if (a.batch_norm) {
+            try std.testing.expect(relDiff(&means[2], &means[0]) <= 8 * relDiff(&means[1], &means[0]) + 1e-6);
+            try std.testing.expect(relDiff(&vars[2], &vars[0]) <= 8 * relDiff(&vars[1], &vars[0]) + 1e-6);
+        }
+    }
+}
