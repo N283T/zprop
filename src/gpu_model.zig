@@ -386,7 +386,7 @@ pub const Runner = struct {
 fn epilogue(a: Act, out: Buffer, res: ?Buffer, n: usize, cols: usize, keep_pre: bool) gpu.Epilogue {
     return .{ .out = out, .res = res, .q_buf = a.cols, .params = .{
         .n = @intCast(n),
-        .kind = @intFromEnum(a.kind),
+        .kind = @backingInt(a.kind),
         .q = a.q,
         .q_from_buf = 0,
         .q_index = 0,

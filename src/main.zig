@@ -516,6 +516,14 @@ fn runModels(cli: *Cli, o: *Options) !u8 {
     var n_skipped: usize = 0;
     const chunk = 16384;
     var start: usize = 0;
+    if (runner) |*r| {
+        // GPU: the CPU featurizes chunk k + 1 (on the pool, driven by a
+        // helper thread) while the GPU runs chunk k (driven by this thread).
+        const fs = try runModelsGpu(cli, o, &pool, r, gmodels, smiles, values, widths, prof, &n_skipped);
+        t_feat = fs.feat;
+        t_net = fs.net;
+        start = n;
+    }
     while (start < n) : (start += chunk) {
         const end = @min(n, start + chunk);
         const t0 = Io.Clock.Timestamp.now(io, .awake);
@@ -532,16 +540,9 @@ fn runModels(cli: *Cli, o: *Options) !u8 {
             n_skipped += 1;
         }
         const t1 = Io.Clock.Timestamp.now(io, .awake);
-        for (models, values, widths, 0..) |*m, v, wd, mi| {
+        for (models, values, widths) |*m, v, wd| {
             const idx: ?i64 = if (o.command == .fingerprint) o.ffn_block_index else null;
-            if (runner) |*r| {
-                r.run(&gmodels[mi], f.graphs, o.batch_size, idx, wd, v[start * wd .. end * wd]) catch |err| switch (err) {
-                    error.OutOfMemory => return err,
-                    else => return cli.fail("--accelerator mps: {s} ({t})", .{ gctx.?.diag.message(), err }),
-                };
-            } else {
-                try runModel(gpa, &pool, m, f, wss, o.batch_size, wd, idx, v[start * wd .. end * wd]);
-            }
+            try runModel(gpa, &pool, m, f, wss, o.batch_size, wd, idx, v[start * wd .. end * wd]);
         }
         t_net += secondsSince(io, t1);
         pool.reset();
@@ -564,6 +565,90 @@ fn runModels(cli: *Cli, o: *Options) !u8 {
         try c.reportKernelTimes(cli.stderr);
     }
     return 0;
+}
+
+const FeatJob = struct {
+    gpa: Allocator,
+    pool: *zchem.parallel.Pool,
+    smiles: []const []const u8,
+    mode: AtomMode,
+    mol: featurize.MolOptions,
+    arena: Allocator,
+    io: Io,
+    result: anyerror!Featurized = error.NotRun,
+    seconds: f64 = 0,
+
+    fn run(job: *FeatJob) void {
+        const t0 = Io.Clock.Timestamp.now(job.io, .awake);
+        job.result = featurizeAll(job.gpa, job.pool, job.smiles, job.mode, job.mol, job.arena);
+        job.seconds = secondsSince(job.io, t0);
+    }
+};
+
+/// `runModels`' loop on the GPU, with featurization overlapped: while this
+/// thread drives the GPU through chunk k, a helper thread runs chunk k + 1's
+/// featurization on the pool (the pool and the GPU never have two drivers;
+/// the graphs are in `gpa`, the error texts in the pool's arenas, which are
+/// reset only between chunks, after the errors of a chunk were reported).
+fn runModelsGpu(cli: *Cli, o: *const Options, pool: *zchem.parallel.Pool, runner: *zp.gpu_model.Runner, gmodels: []zp.gpu_model.Model, smiles: []const []const u8, values: []const []f32, widths: []const usize, prof: ?*zp.profile.Profile, n_skipped: *usize) !struct { feat: f64, net: f64 } {
+    const gpa = cli.init.gpa;
+    const io = cli.init.io;
+    const arena = cli.init.arena.allocator();
+    const n = smiles.len;
+    const chunk = 16384;
+    const mode = gmodels[0].m.atom_mode;
+    var t_feat: f64 = 0;
+    var t_net: f64 = 0;
+    var job: FeatJob = .{ .gpa = gpa, .pool = pool, .smiles = smiles[0..@min(n, chunk)], .mode = mode, .mol = o.mol, .arena = arena, .io = io };
+    const tp = zp.profile.start(prof);
+    job.run();
+    zp.profile.stop(prof, .featurize, tp);
+    t_feat += job.seconds;
+    var cur: ?Featurized = try job.result;
+    defer if (cur) |f| freeGraphs(gpa, f);
+    var start: usize = 0;
+    while (start < n) : (start += chunk) {
+        const end = @min(n, start + chunk);
+        const f = cur.?;
+        for (f.errors, start..) |e, i| {
+            const msg = e orelse continue;
+            if (!o.skip_invalid)
+                return cli.fail("row {d}: cannot read SMILES '{s}': {s} (--skip-invalid leaves its outputs empty)", .{ i + 1, smiles[i], msg });
+            try cli.stderr.print("zchemprop: row {d}: skipped '{s}': {s}\n", .{ i + 1, smiles[i], msg });
+            n_skipped.* += 1;
+        }
+        pool.reset();
+        // The next chunk's featurization, on a helper thread.
+        var helper: ?std.Thread = null;
+        if (end < n) {
+            job = .{ .gpa = gpa, .pool = pool, .smiles = smiles[end..@min(n, end + chunk)], .mode = mode, .mol = o.mol, .arena = arena, .io = io };
+            helper = std.Thread.spawn(.{}, FeatJob.run, .{&job}) catch null;
+            if (helper == null) job.run();
+        }
+        const t1 = Io.Clock.Timestamp.now(io, .awake);
+        var net_err: ?anyerror = null;
+        for (gmodels, values, widths) |*gm, v, wd| {
+            const idx: ?i64 = if (o.command == .fingerprint) o.ffn_block_index else null;
+            runner.run(gm, f.graphs, o.batch_size, idx, wd, v[start * wd .. end * wd]) catch |err| {
+                net_err = err;
+                break;
+            };
+        }
+        t_net += secondsSince(io, t1);
+        if (helper) |h| h.join();
+        if (net_err) |err| {
+            if (end < n) if (job.result) |nf| freeGraphs(gpa, nf) else |_| {};
+            if (err == error.OutOfMemory) return err;
+            return cli.fail("--accelerator mps: {s} ({t})", .{ runner.ctx.diag.message(), err });
+        }
+        freeGraphs(gpa, f);
+        cur = null;
+        if (end < n) {
+            t_feat += job.seconds;
+            cur = try job.result;
+        }
+    }
+    return .{ .feat = t_feat, .net = t_net };
 }
 
 // --- output ----------------------------------------------------------------------

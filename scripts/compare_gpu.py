@@ -46,6 +46,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import csv
 import filecmp
 import os
 import re
@@ -109,6 +110,13 @@ class Diff:
 
 def numbers(path: Path, skip: int) -> np.ndarray:
     return cm.read_numbers(path, skip)
+
+
+def numbers_nan(path: Path, skip: int) -> np.ndarray:
+    """Like `numbers`, an empty cell (an unreadable molecule) as NaN."""
+    with open(path) as f:
+        rows = list(csv.reader(f))[1:]
+    return np.array([[float(x) if x else np.nan for x in r[skip:]] for r in rows])
 
 
 def compare_one(model: Path, inp: Path, work: Path, fp_indices: list[int]) -> tuple[Diff, Diff]:
@@ -203,6 +211,43 @@ def cmd_inference(args: argparse.Namespace) -> int:
     print(f"{'ok ' if same_b else 'BAD'} GPU predictions with -b 64 and -b 1000: same bytes")
     print(f"{'ok ' if same_r else 'BAD'} two GPU runs: same bytes")
     bad += (not same_b) + (not same_r)
+    # An ensemble (mean and individual files) and unreadable SMILES.
+    ens = []
+    for k, (agg, act) in enumerate((("mean", "relu"), ("sum", "elu"), ("norm", "tanh"))):
+        path = vdir / f"ensemble_{k}.pt"
+        if not path.exists():
+            g = torch.Generator().manual_seed(args.seed + 100 + k)
+            cm.save_model(
+                path,
+                cm.make(args.d_h, g, n_tasks=2, agg=agg, activation=act, ffn_activation=act),
+            )
+        ens.append(path)
+    bad_inp = work / "with_invalid.csv"
+    rows = smiles[:300]
+    rows[7], rows[150] = "not_a_smiles", "C1CC"
+    cm.write_input(bad_inp, rows)
+    for dev in ("cpu", "mps"):
+        run(
+            "predict",
+            "-i",
+            str(bad_inp),
+            "-o",
+            str(work / f"ens_{dev}.csv"),
+            "--model-paths",
+            *map(str, ens),
+            "--skip-invalid",
+            "--accelerator",
+            dev,
+        )
+    for suffix in ("", "_individual"):
+        a = numbers_nan(work / f"ens_cpu{suffix}.csv", 1)
+        b = numbers_nan(work / f"ens_mps{suffix}.csv", 1)
+        same_empty = bool((np.isnan(a) == np.isnan(b)).all())
+        keep = ~np.isnan(a).any(axis=1)
+        d = Diff()
+        d.add(a[keep], b[keep])
+        ok = same_empty and d.over == 0 and int(keep.sum()) == 298
+        print(f"{'ok ' if ok else 'BAD'} ensemble of 3 with 2 unreadable SMILES{suffix}: {d}")
     print("all checks passed" if bad == 0 else f"{bad} failures")
     return 1 if bad else 0
 
@@ -329,6 +374,8 @@ def cmd_determinism(args: argparse.Namespace) -> int:
         dirs = []
         for k in range(2):
             out = work / f"run{k}"
+            # The second run with one thread: the thread count changes nothing.
+            threads = ["-t", "1"] if k == 1 else []
             train(
                 data,
                 out,
@@ -342,6 +389,7 @@ def cmd_determinism(args: argparse.Namespace) -> int:
                     "--accelerator",
                     "mps",
                     "--save-smiles-splits",
+                    *threads,
                     *extra,
                 ],
             )
@@ -350,7 +398,10 @@ def cmd_determinism(args: argparse.Namespace) -> int:
         diff = [str(f) for f in files if not filecmp.cmp(dirs[0] / f, dirs[1] / f, shallow=False)]
         ok = not diff
         bad += not ok
-        print(f"{'ok ' if ok else 'BAD'} {name}: {len(files)} files, differing: {diff or 'none'}")
+        print(
+            f"{'ok ' if ok else 'BAD'} {name} (default threads, then -t 1): "
+            f"{len(files)} files, differing: {diff or 'none'}"
+        )
     print("all checks passed" if bad == 0 else f"{bad} failures")
     return 1 if bad else 0
 

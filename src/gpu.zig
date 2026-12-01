@@ -156,6 +156,13 @@ pub const Context = struct {
     }
 
     pub fn deinit(self: *Context) void {
+        // Encoding interrupted by an error: end the encoder (Metal requires
+        // it) and drop the command buffer uncommitted.
+        if (self.enc) |e| e.end();
+        self.enc = null;
+        self.cb = null;
+        if (self.pool) |p| p.pop();
+        self.pool = null;
         self.drain() catch {};
         for (self.inflight.items) |f| f.cb.releaseIt();
         self.inflight.deinit(self.gpa);

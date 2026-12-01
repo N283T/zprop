@@ -363,6 +363,9 @@ pub const Trainer = struct {
         var made: std.ArrayList(Buffer) = .empty;
         defer made.deinit(gpa);
         errdefer for (made.items) |b| b.deinit();
+        // The per-depth and per-layer lists (their buffers are in `made`).
+        inline for (.{ "h_in", "msg", "z", "h", "drop_h", "f_in", "f_pre", "drop_f" }) |f| @field(self, f) = &.{};
+        errdefer inline for (.{ "h_in", "msg", "z", "h", "drop_h", "f_in", "f_pre", "drop_f" }) |f| gpa.free(@field(self, f));
         const B = struct {
             fn mk(c: *gpu.Context, list: *std.ArrayList(Buffer), g: Allocator, comptime T: type, n: usize) !Buffer {
                 const b = try c.buffer(T, @max(n, 1));
@@ -728,7 +731,7 @@ pub const Trainer = struct {
         const is_prelu = a.activation == .prelu;
         var p: ActBwdParams = .{
             .n = u(n),
-            .kind = @intFromEnum(actKind(a.activation)),
+            .kind = @backingInt(actKind(a.activation)),
             .q = switch (a.activation) {
                 .leaky_relu => |sl| sl,
                 .elu => |al| al,
@@ -737,7 +740,7 @@ pub const Trainer = struct {
             .q_from_buf = @intFromBool(is_prelu),
             .q_index = if (self.layout.prelu) |o| u(o) else 0,
             .has_mask = @intFromBool(mask != null),
-            .acc_mode = if (acc != null) @intFromEnum(acc_mode) else 0,
+            .acc_mode = if (acc != null) @backingInt(acc_mode) else 0,
             .prelu = @intFromBool(is_prelu),
             .w = u(@max(w, 1)),
         };

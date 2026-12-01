@@ -44,6 +44,10 @@ zchemprop predict -i molecules.csv -o preds.csv --model-paths model.pt --raw-out
 
 # Learned representations (chemprop fingerprint): fps_0.csv, one per model.
 zchemprop fingerprint -i molecules.csv -o fps.csv --model-paths model.pt --ffn-block-index 0
+
+# Any of these on the Apple GPU (see "GPU"): float32 results that differ
+# from the CPU's in rounding only.
+zchemprop train -i data.csv -o OUT --pytorch-seed 0 --accelerator mps
 ```
 
 Options follow chemprop's CLI: `-s/--smiles-columns`, `--no-header-row`,
@@ -51,11 +55,15 @@ Options follow chemprop's CLI: `-s/--smiles-columns`, `--no-header-row`,
 matches the model), `--keep-h`, `--ignore-stereo`, `-b/--batch-size`, `-o`
 (default `INPUT_preds.csv`, `INPUT_fps.csv`). zchemprop adds `-t/--threads`
 (default: all CPUs), `--raw-outputs`, `--skip-invalid` (leave the outputs of
-an unreadable SMILES empty instead of failing, as chemprop does) and
-`--timing`. chemprop options that would change the result and that zchemprop
-does not implement (`--add-h`, `--reorder-atoms`, extra descriptors and
-features, reactions, uncertainty and calibration methods, ...) are refused;
-`--accelerator`, `--devices` and `--num-workers` are accepted and ignored.
+an unreadable SMILES empty instead of failing, as chemprop does), `--timing`
+and `--profile` (time per phase). chemprop options that would change the
+result and that zchemprop does not implement (`--add-h`, `--reorder-atoms`,
+extra descriptors and features, reactions, uncertainty and calibration
+methods, ...) are refused. `--accelerator` selects the device: `cpu` and
+`auto` (the default) the CPU, `mps`, `gpu` and `metal` the Apple GPU (see
+"GPU"); any other value is refused. `--devices` takes `auto`, `1` or `-1`
+(zchemprop uses one device; other values are refused), `--num-workers` is
+accepted and changes nothing.
 `zchemprop featurize -i FILE.smi` writes chemprop's molecule graphs as text
 (for the differential tests).
 
@@ -117,9 +125,10 @@ ELU, TANH, PRELU), `--multiclass-num-classes`, `--metrics` (mse, mae, rmse,
 r2; roc, prc, accuracy, f1, binary-mcc; multiclass-mcc), `--tracking-metric`,
 `--show-individual-scores`, `--save-smiles-splits`, the featurizer options
 of `predict`. Every other
-chemprop option is refused with a message that names it (`--accelerator`,
-`--devices`, `-n/--num-workers`, `--no-cache` and `--remove-checkpoints` are
-accepted: they change nothing here). chemprop's `-t` is `--task-type`;
+chemprop option is refused with a message that names it (`-n/--num-workers`,
+`--no-cache` and `--remove-checkpoints` are accepted: they change nothing
+here; `--accelerator` and `--devices` are those of `predict`, so `train
+--accelerator mps` trains on the GPU). chemprop's `-t` is `--task-type`;
 zchemprop's `-t` is the thread count. For testing, `--trace` also writes
 each model's initial weights (`init.pt`) and the batch orders, learning
 rates and losses of every step (`trace.json`), and `--perturb-init SEED`

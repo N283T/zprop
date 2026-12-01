@@ -154,7 +154,7 @@ def main() -> int:
                 if n == 100000 and model == big_model and "predict-big" not in parts:
                     continue
                 base = [str(ZCHEMPROP), "predict", "-i", str(inp), "-o", str(WORK / "p.csv")]
-                base += ["--model-paths", str(model)]
+                base += ["--model-paths", str(model), "--skip-invalid"]
                 cpu = timed(base, args.repeat)
                 gpu = timed([*base, "--accelerator", "mps"], args.repeat)
                 row(f"predict {n:,}, {mname}", cpu, gpu)

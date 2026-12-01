@@ -607,6 +607,12 @@ pub const Replicate = struct {
             }
         }
 
+        // The training buffers are not needed any more (the test
+        // predictions below run on buffers of their own).
+        if (gt) |*t| {
+            t.deinit();
+            gt = null;
+        }
         // The best model, written and read back: test predictions come
         // from the file as `zchemprop predict` computes them.
         const file = try self.writeModel(best, best_bn_mean, best_bn_var, best_bn_batches);
