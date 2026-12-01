@@ -311,8 +311,8 @@ pub const Runner = struct {
         try ctx.begin();
         const e: Enc = .{ .ctx = ctx };
         e.buildX(x, V, E, src, ne, d_v, if (bond) d_e else 0, na);
-        try ctx.gemmSplit(.of(h0, 0, ne, dh), .of(x, 0, ne, xw), .transposeOf(gm.w_i, 0, dh, xw), if (gm.b_i != null) .bias else .zero, if (gm.b_i) |b| .{ .buf = b } else null, false);
-        act(e, gm.tau, h, h0, null, ne * dh, dh);
+        // H_0 = W_i x; H = tau(H_0) in the product's epilogue.
+        try ctx.gemmAct(.of(h0, 0, ne, dh), .of(x, 0, ne, xw), .transposeOf(gm.w_i, 0, dh, xw), if (gm.b_i != null) .bias else .zero, if (gm.b_i) |b| .{ .buf = b } else null, false, epilogue(gm.tau, h, null, ne * dh, dh, true));
         for (1..m.depth) |_| {
             if (m.undirected) {
                 e.undirected(tmp, h, rev, ne, dh);
@@ -326,13 +326,13 @@ pub const Runner = struct {
                 e.gatherSum(ma, vm, ne, in_start, in_list, ne, na, hw);
                 e.gatherRows(mbuf, ma, na, src, ne, hw);
             }
-            try ctx.gemmSplit(.of(tmp, 0, ne, dh), .of(mbuf, 0, ne, hw), .transposeOf(gm.w_h, 0, dh, hw), if (gm.b_h != null) .bias else .zero, if (gm.b_h) |b| .{ .buf = b } else null, false);
-            act(e, gm.tau, h, tmp, h0, ne * dh, dh);
+            // H = tau(H_0 + W_h M) in the product's epilogue.
+            try ctx.gemmAct(.of(tmp, 0, ne, dh), .of(mbuf, 0, ne, hw), .transposeOf(gm.w_h, 0, dh, hw), if (gm.b_h != null) .bias else .zero, if (gm.b_h) |b| .{ .buf = b } else null, false, epilogue(gm.tau, h, h0, ne * dh, dh, false));
         }
         e.gatherSum(ma, h, ne, in_start, in_list, ne, na, dh);
         e.concat(vm, V, ma, na, d_v, dh);
-        try ctx.gemmSplit(.of(hv, 0, na, dh), .of(vm, 0, na, d_v + dh), .transposeOf(gm.w_o, 0, dh, d_v + dh), .bias, .{ .buf = gm.b_o }, false);
-        act(e, gm.tau, hv, hv, null, na * dh, dh);
+        // H_v = tau(W_o [V | M_v]), the activation in the epilogue (in place).
+        try ctx.gemmAct(.of(hv, 0, na, dh), .of(vm, 0, na, d_v + dh), .transposeOf(gm.w_o, 0, dh, d_v + dh), .bias, .{ .buf = gm.b_o }, false, epilogue(gm.tau, hv, null, na * dh, dh, false));
         switch (m.agg) {
             .mean => e.aggregate(z, hv, mol_start, nm, na, dh, 0, 0),
             .sum => e.aggregate(z, hv, mol_start, nm, na, dh, 1, 0),
@@ -362,9 +362,16 @@ pub const Runner = struct {
         var cur = z;
         var cur_w = dh;
         for (m.ffn[0..blocks], 0..) |*l, k| {
-            if (k > 0) act(e, gm.ffn_act, cur, cur, null, nm * cur_w, cur_w);
             const o = if (k % 2 == 0) f1 else f2;
-            try ctx.gemmSplit(.of(o, 0, nm, l.out_features), .of(cur, 0, nm, l.in_features), .transposeOf(gm.ffn_w[k], 0, l.out_features, l.in_features), .bias, .{ .buf = gm.ffn_b[k] }, false);
+            const c: Mat = .of(o, 0, nm, l.out_features);
+            const in_m: Mat = .of(cur, 0, nm, l.in_features);
+            const wt: Mat = .transposeOf(gm.ffn_w[k], 0, l.out_features, l.in_features);
+            if (k + 1 < blocks) {
+                // The next block's activation, in place, in the epilogue.
+                try ctx.gemmAct(c, in_m, wt, .bias, .{ .buf = gm.ffn_b[k] }, false, epilogue(gm.ffn_act, o, null, nm * l.out_features, l.out_features, false));
+            } else {
+                try ctx.gemmSplit(c, in_m, wt, .bias, .{ .buf = gm.ffn_b[k] }, false);
+            }
             cur = o;
             cur_w = l.out_features;
         }
@@ -373,6 +380,25 @@ pub const Runner = struct {
         self.sets[set].last_use = ctx.lastSeq();
     }
 };
+
+/// The activation `a` as a product's epilogue into `out` (with the residual
+/// `res`; `keep_pre`: the product's own output kept in C).
+fn epilogue(a: Act, out: Buffer, res: ?Buffer, n: usize, cols: usize, keep_pre: bool) gpu.Epilogue {
+    return .{ .out = out, .res = res, .q_buf = a.cols, .params = .{
+        .n = @intCast(n),
+        .kind = @intFromEnum(a.kind),
+        .q = a.q,
+        .q_from_buf = 0,
+        .q_index = 0,
+        .cols = @intCast(@max(cols, 1)),
+        .has_res = @intFromBool(res != null),
+        .has_drop = 0,
+        .rate = 0,
+        .key_lo = 0,
+        .key_hi = 0,
+        .write_x = @intFromBool(keep_pre),
+    } };
+}
 
 fn act(e: Enc, a: Act, out: Buffer, x: Buffer, res: ?Buffer, n: usize, cols: usize) void {
     e.act(out, x, res, null, a.cols, .{
