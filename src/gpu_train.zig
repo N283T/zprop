@@ -463,6 +463,7 @@ pub const Trainer = struct {
     }
 
     pub fn deinit(self: *Self) void {
+        self.ctx.abandon();
         self.ctx.drain() catch {};
         inline for (@typeInfo(Self).@"struct".field_names) |f| {
             const F = @FieldType(Self, f);
@@ -937,11 +938,7 @@ pub const Trainer = struct {
     /// Validation outputs: room for `n` molecules.
     pub fn reserveEval(self: *Self, n: usize) !void {
         const need = @max(n * self.arch.nOut(), 1);
-        if (self.eval_out) |b| if (b.len >= need * 4) return;
-        try self.ctx.drain();
-        if (self.eval_out) |b| b.deinit();
-        self.eval_out = null;
-        self.eval_out = try self.ctx.buffer(f32, need);
+        _ = try self.ctx.replaceBuffer(&self.eval_out, f32, need, 0);
     }
 
     /// Copies `self.out` to rows `row..` of the validation outputs.

@@ -131,17 +131,13 @@ pub const Model = struct {
 };
 
 /// A buffer that grows; the old one is released once no work in flight
-/// can use it (`Context.retire`).
+/// can use it (`Context.replaceBuffer`).
 const Grow = struct {
     buf: ?Buffer = null,
 
     fn get(self: *Grow, ctx: *gpu.Context, comptime T: type, n: usize) !Buffer {
-        const need = @max(n, 1) * @sizeOf(T);
-        if (self.buf) |b| if (b.len >= need) return b;
-        const nb = try ctx.buffer(T, @max(n, 1) + @max(n, 1) / 4);
-        if (self.buf) |old| ctx.retire(old);
-        self.buf = nb;
-        return nb;
+        const m = @max(n, 1);
+        return ctx.replaceBuffer(&self.buf, T, m, m / 4);
     }
 
     fn deinit(self: *Grow) void {
@@ -189,6 +185,7 @@ pub const Runner = struct {
     }
 
     pub fn deinit(self: *Runner) void {
+        self.ctx.abandon();
         self.ctx.drain() catch {};
         for (&self.sets) |*s| inline for (.{ "V", "E", "src", "rev", "in_start", "in_list", "mol_start" }) |f| @field(s, f).deinit();
         inline for (.{ "x", "h0", "h", "tmp", "m_atoms", "m", "vm", "hv", "logits", "z", "f1", "f2", "out" }) |f| @field(self, f).deinit();

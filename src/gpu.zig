@@ -17,8 +17,13 @@
 //!   completion has been waited for and its status checked; a failure is an
 //!   error with Metal's message, never ignored.
 //! - Command buffers do not retain buffers. A buffer that is replaced while
-//!   work may be in flight goes to `retire`, which releases it only after
-//!   the next full `drain`.
+//!   work may be in flight, or that the open command buffer may use, is
+//!   replaced only through `replaceBuffer`: room in `retired` is reserved
+//!   before the new buffer is made, so the old one always goes to `retired`
+//!   and is released after the next full `drain` (never at once).
+//!   `drain` is called with no command buffer open (`abandon` drops an
+//!   open one, uncommitted, on error paths) and waits for every committed
+//!   command buffer even when one of them failed.
 //! - Each `begin`/`commit` pair runs inside its own autorelease pool, so a
 //!   run of any length keeps a bounded number of Objective-C objects.
 
@@ -155,14 +160,19 @@ pub const Context = struct {
         return self;
     }
 
-    pub fn deinit(self: *Context) void {
-        // Encoding interrupted by an error: end the encoder (Metal requires
-        // it) and drop the command buffer uncommitted.
+    /// Drops the open command buffer, if any, without committing it
+    /// (encoding interrupted by an error): its encoder is ended (Metal
+    /// requires it); nothing it encoded ever runs.
+    pub fn abandon(self: *Context) void {
         if (self.enc) |e| e.end();
         self.enc = null;
         self.cb = null;
         if (self.pool) |p| p.pop();
         self.pool = null;
+    }
+
+    pub fn deinit(self: *Context) void {
+        self.abandon();
         self.drain() catch {};
         for (self.inflight.items) |f| f.cb.releaseIt();
         self.inflight.deinit(self.gpa);
@@ -189,13 +199,21 @@ pub const Context = struct {
         return self.dev.buffer(bytes, &self.diag);
     }
 
-    /// Releases `b` after the next `drain` (work in flight may use it).
-    pub fn retire(self: *Context, b: Buffer) void {
-        self.retired.append(self.gpa, b) catch {
-            // Without room to remember it, wait now and release at once.
-            self.drain() catch {};
-            b.deinit();
+    /// A buffer of at least `n` elements of `T` in `slot` (allocating
+    /// `n + extra`): the old one, which work in flight or the open command
+    /// buffer may still use, is kept until the next `drain`. Room for it is
+    /// reserved before anything is allocated, so on any error the old buffer
+    /// stays in `slot`, alive.
+    pub fn replaceBuffer(self: *Context, slot: *?Buffer, comptime T: type, n: usize, extra: usize) metal.Error!Buffer {
+        if (slot.*) |b| if (b.len >= n * @sizeOf(T)) return b;
+        self.retired.ensureUnusedCapacity(self.gpa, 1) catch {
+            self.diag.set("out of memory", .{});
+            return error.GpuOutOfMemory;
         };
+        const nb = try self.buffer(T, n + extra);
+        if (slot.*) |old| self.retired.appendAssumeCapacity(old);
+        slot.* = nb;
+        return nb;
     }
 
     // --- command buffers -------------------------------------------------
@@ -296,11 +314,21 @@ pub const Context = struct {
         return self.inflight.items.len > 0 and self.inflight.items[0].seq <= seq;
     }
 
-    /// Waits for every command buffer, then releases retired buffers.
+    /// Waits for every committed command buffer (all of them, even after
+    /// one has failed: the first failure is returned once none is left
+    /// running), then releases the retired buffers. Not with a command
+    /// buffer open (see `abandon`).
     pub fn drain(self: *Context) metal.Error!void {
-        try self.waitFor(0);
+        std.debug.assert(self.cb == null);
+        var first: ?metal.Error = null;
+        while (self.inflight.items.len > 0) {
+            self.waitOldest() catch |err| {
+                if (first == null) first = err;
+            };
+        }
         for (self.retired.items) |b| b.deinit();
         self.retired.clearRetainingCapacity();
+        if (first) |err| return err;
     }
 
     // --- dispatch helpers -----------------------------------------------
@@ -491,11 +519,7 @@ pub const Context = struct {
     }
 
     fn splitWorkspace(self: *Context, n: usize) metal.Error!Buffer {
-        if (self.split_ws) |b| if (b.len >= n * 4) return b;
-        const nb = try self.buffer(f32, n + n / 2);
-        if (self.split_ws) |old| self.retire(old);
-        self.split_ws = nb;
-        return nb;
+        return self.replaceBuffer(&self.split_ws, f32, n, n / 2);
     }
 };
 
