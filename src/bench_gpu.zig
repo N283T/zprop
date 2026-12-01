@@ -9,7 +9,6 @@ const gemm = zp.gemm;
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     var diag: gpu.Diag = .{};
-    zp.metal.fast_math = std.c.getenv("FASTMATH") != null;
     const ctx = gpu.Context.init(gpa, &diag) catch |err| {
         std.debug.print("no GPU: {s} ({t})\n", .{ diag.message(), err });
         return;
@@ -40,7 +39,6 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     try mpsBench(ctx, init.io);
-    if (std.c.getenv("GEMM2") != null) return gemm2Bench(gpa, init.io);
     for ([_]usize{ 1, 1 << 20 }) |n| {
         const a = try ctx.buffer(f32, n);
         defer a.deinit();
@@ -101,14 +99,17 @@ pub fn main(init: std.process.Init) !void {
         try ctx.commit();
         try ctx.drain();
         prof = .init(init.io);
-        ctx.prof = &prof;
-        ctx.gpu_seconds = 0;
-        try ctx.begin();
-        for (0..reps) |_| try ctx.gemmSplit(.of(c, 0, s.m, s.n), am, bm, if (dir) .bias else .zero, if (dir) .{ .buf = bias_buf } else null, !dir);
-        try ctx.commit();
-        try ctx.drain();
-        ctx.prof = null;
-        const sec = ctx.gpu_seconds / @as(f64, @floatFromInt(reps));
+        var sec: f64 = 1e9;
+        for (0..3) |_| {
+            ctx.prof = &prof;
+            ctx.gpu_seconds = 0;
+            try ctx.begin();
+            for (0..reps) |_| try ctx.gemmSplit(.of(c, 0, s.m, s.n), am, bm, if (dir) .bias else .zero, if (dir) .{ .buf = bias_buf } else null, !dir);
+            try ctx.commit();
+            try ctx.drain();
+            ctx.prof = null;
+            sec = @min(sec, ctx.gpu_seconds / @as(f64, @floatFromInt(reps)));
+        }
         // CPU reference.
         const cc = try gpa.alloc(f32, s.m * s.n);
         defer gpa.free(cc);
@@ -176,113 +177,4 @@ fn mpsBench(ctx: *gpu.Context, io: std.Io) !void {
         const sec = ctx.gpu_seconds / 20;
         std.debug.print("MPS {d} x {d} x {d}: {d:.1} us {d:.2} TFLOP/s\n", .{ M, K, N, sec * 1e6, 2.0 * @as(f64, @floatFromInt(M * N * K)) / sec / 1e12 });
     }
-}
-
-fn gemm2Bench(gpa: std.mem.Allocator, io: std.Io) !void {
-    const m = zp.metal;
-    var diag: m.Diag = .{};
-    var dev = m.Device.open(@embedFile("shaders/gemm2.metal"), &diag) catch |err| {
-        std.debug.print("{s}\n", .{diag.message()});
-        return err;
-    };
-    defer dev.deinit();
-    const Variant = struct { suf: []const u8, bm: usize, bn: usize, threads: usize };
-    const variants = [_]Variant{
-        .{ .suf = "a", .bm = 64, .bn = 64, .threads = 128 },
-        .{ .suf = "b", .bm = 64, .bn = 64, .threads = 128 },
-        .{ .suf = "c", .bm = 128, .bn = 64, .threads = 256 },
-        .{ .suf = "d", .bm = 64, .bn = 128, .threads = 256 },
-        .{ .suf = "e", .bm = 128, .bn = 128, .threads = 512 },
-        .{ .suf = "f", .bm = 64, .bn = 64, .threads = 64 },
-    };
-    const shapes = [_][5]usize{
-        .{ 3500, 86, 300, 0, 1 },
-        .{ 3500, 300, 300, 0, 1 },
-        .{ 300, 3500, 300, 1, 0 },
-        .{ 3500, 300, 300, 0, 0 },
-        .{ 3500, 600, 600, 0, 1 },
-        .{ 14000, 2048, 2048, 0, 1 },
-        .{ 2048, 14000, 2048, 1, 0 },
-        .{ 14000, 2048, 2048, 0, 0 },
-        .{ 1600, 372, 300, 0, 1 },
-    };
-    var prng: std.Random.DefaultPrng = .init(3);
-    const r = prng.random();
-    for (shapes) |sh| {
-        const M = sh[0];
-        const K = sh[1];
-        const N = sh[2];
-        const ta = sh[3] == 1;
-        const tb = sh[4] == 1;
-        const a = try dev.buffer(M * K * 4, &diag);
-        defer a.deinit();
-        const b = try dev.buffer(K * N * 4, &diag);
-        defer b.deinit();
-        const c = try dev.buffer(M * N * 4, &diag);
-        defer c.deinit();
-        for (a.slice(f32)[0 .. M * K]) |*x| x.* = r.float(f32) - 0.5;
-        for (b.slice(f32)[0 .. K * N]) |*x| x.* = r.float(f32) - 0.5;
-        const cc = try gpa.alloc(f32, M * N);
-        defer gpa.free(cc);
-        var ws = try gemm.Workspace(f32).init(gpa, 1);
-        defer ws.deinit();
-        const ao: gemm.Operand(f32) = if (ta) .transposeOf(a.slice(f32)[0 .. M * K], K, M) else .of(a.slice(f32)[0 .. M * K], M, K);
-        const bo: gemm.Operand(f32) = if (tb) .transposeOf(b.slice(f32)[0 .. K * N], N, K) else .of(b.slice(f32)[0 .. K * N], K, N);
-        try gemm.gemm(f32, null, &ws, .of(cc, M, N), ao, bo, .zero, null);
-        std.debug.print("{d} x {d} x {d} {s}{s}:", .{ M, K, N, if (ta) "T" else "N", if (tb) "T" else "N" });
-        for (variants) |v| {
-            var name_buf: [16:0]u8 = @splat(0);
-            const name_s = std.fmt.bufPrint(&name_buf, "g2{s}{s}_{s}", .{ if (ta) "t" else "n", if (tb) "t" else "n", v.suf }) catch unreachable;
-            const name: [:0]const u8 = name_buf[0..name_s.len :0];
-            const pipe = blk: {
-                const Name = struct {
-                    fn get(d: *m.Device, n: [:0]const u8, dg: *m.Diag) !m.Pipeline {
-                        inline for (.{ "g2nn_", "g2nt_", "g2tn_", "g2tt_" }) |pre| inline for (.{ "a", "b", "c", "d", "e", "f" }) |sf| {
-                            if (std.mem.eql(u8, n, pre ++ sf)) return d.pipeline(pre ++ sf, dg);
-                        };
-                        return error.PipelineFailed;
-                    }
-                };
-                break :blk try Name.get(&dev, name, &diag);
-            };
-            defer m.release(pipe.obj);
-            const params = extern struct { M: u32, N: u32, K: u32, lda: u32, ldb: u32, ldc: u32, init: u32, kps: u32, splits: u32 }{
-                .M = @intCast(M),
-                .N = @intCast(N),
-                .K = @intCast(K),
-                .lda = @intCast(if (ta) M else K),
-                .ldb = @intCast(if (tb) K else N),
-                .ldc = @intCast(N),
-                .init = 0,
-                .kps = @intCast(K),
-                .splits = 1,
-            };
-            var best: f64 = 1e9;
-            for (0..3) |_| {
-                const pool = m.AutoreleasePool.push();
-                defer pool.pop();
-                const cb = try dev.commandBuffer(&diag);
-                const e = try cb.encoder(&diag);
-                for (0..10) |_| {
-                    e.setPipeline(pipe);
-                    e.setBuffer(a, 0, 0);
-                    e.setBuffer(b, 0, 1);
-                    e.setBuffer(c, 0, 2);
-                    e.setBuffer(c, 0, 3);
-                    e.setBuffer(c, 0, 4);
-                    e.setBytes(std.mem.asBytes(&params), 5);
-                    e.dispatchGroups(.{ .width = (N + v.bn - 1) / v.bn, .height = (M + v.bm - 1) / v.bm }, .{ .width = v.threads });
-                }
-                e.end();
-                cb.commit();
-                try cb.wait(&diag);
-                best = @min(best, cb.gpuSeconds() / 10);
-            }
-            var same = true;
-            for (cc, c.slice(f32)[0 .. M * N]) |x, y| same = same and x == y;
-            std.debug.print("  {s} {d:.2} TF{s}", .{ v.suf, 2.0 * @as(f64, @floatFromInt(M * N * K)) / best / 1e12, if (same) "" else "(!)" });
-        }
-        std.debug.print("\n", .{});
-    }
-    _ = io;
 }

@@ -85,11 +85,12 @@ pub const Context = struct {
     /// command buffer; past `split_flops` the work goes on in a new one.
     flops: f64 = 0,
     kernel_times: ?[]f64 = null,
+    timed_kernel: ?Kernel = null,
     kernel_counts: ?[]u64 = null,
 
     const n_kernels = std.enums.values(Kernel).len;
 
-    const InFlight = struct { cb: metal.CommandBuffer, seq: u64 };
+    const InFlight = struct { cb: metal.CommandBuffer, seq: u64, kernel: ?Kernel = null };
 
     /// Opens the GPU and compiles the kernels. On failure `diag` says why.
     pub fn init(gpa: Allocator, diag: *Diag) metal.Error!*Context {
@@ -111,7 +112,7 @@ pub const Context = struct {
             self.pipelines[i] = try self.dev.pipeline(@tagName(k), diag);
             built += 1;
         }
-        if (std.c.getenv("ZCHEMPROP_GPU_KERNEL_TIMES") != null) {
+        if (metal.enabled and std.c.getenv("ZCHEMPROP_GPU_KERNEL_TIMES") != null) {
             self.kernel_times = gpa.alloc(f64, n_kernels) catch null;
             self.kernel_counts = gpa.alloc(u64, n_kernels) catch null;
             if (self.kernel_times == null or self.kernel_counts == null) {
@@ -207,7 +208,7 @@ pub const Context = struct {
         self.enc = null;
         self.cb = null;
         cb.retainIt();
-        self.inflight.append(self.gpa, .{ .cb = cb, .seq = self.committed + 1 }) catch {
+        self.inflight.append(self.gpa, .{ .cb = cb, .seq = self.committed + 1, .kernel = self.timed_kernel }) catch {
             cb.commit();
             self.pool.?.pop();
             self.pool = null;
@@ -235,6 +236,10 @@ pub const Context = struct {
         defer f.cb.releaseIt();
         try f.cb.wait(&self.diag);
         if (self.prof != null or self.kernel_times != null) self.gpu_seconds += f.cb.gpuSeconds();
+        if (self.kernel_times) |kt| if (f.kernel) |k| {
+            kt[@backingInt(k)] += f.cb.gpuSeconds();
+            self.kernel_counts.?[@backingInt(k)] += 1;
+        };
     }
 
     /// The sequence number of the last committed command buffer.
@@ -294,15 +299,15 @@ pub const Context = struct {
 
     /// Counts a dispatch. With `kernel_times` (`ZCHEMPROP_GPU_KERNEL_TIMES`
     /// in the environment, for profiling only) every dispatch is committed
-    /// and waited for on its own, and its GPU time is added to its kernel.
+    /// in a command buffer of its own (not waited for: the GPU stays busy),
+    /// and its GPU time goes to its kernel when the command buffer is
+    /// retired.
     pub fn dispatched(self: *Context, k: Kernel) void {
         self.dispatches += 1;
-        const kt = self.kernel_times orelse return;
-        self.commit() catch return;
-        const before = self.gpu_seconds;
-        self.waitFor(0) catch {};
-        kt[@backingInt(k)] += self.gpu_seconds - before;
-        self.kernel_counts.?[@backingInt(k)] += 1;
+        if (self.kernel_times == null) return;
+        self.timed_kernel = k;
+        self.commit() catch {};
+        self.timed_kernel = null;
         self.begin() catch {};
     }
 

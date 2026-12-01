@@ -425,7 +425,7 @@ test "GPU gradients, outputs and losses against the CPU's (f64 reference)" {
         return err;
     };
     defer ctx.deinit();
-    const report = std.c.getenv("ZCHEMPROP_GPU_REPORT") != null;
+    const report = zp.metal.enabled and std.c.getenv("ZCHEMPROP_GPU_REPORT") != null;
     var buf: [40]Case = undefined;
     var stats: Stats = .{};
     defer stats.gpu_errs.deinit(gpa);

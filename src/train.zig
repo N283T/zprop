@@ -122,6 +122,9 @@ pub const Env = struct {
     /// `--accelerator mps`: train, validate and predict on the GPU (the
     /// fast track; the CPU builds the batches and computes the metrics).
     gpu: ?*gpu.Context = null,
+    /// `ZCHEMPROP_MEMLOG` in the environment: memory after every epoch (the
+    /// checks of long runs).
+    memlog: bool = false,
 };
 
 /// What the comparison with chemprop's instrumented run looks at: the
@@ -445,9 +448,7 @@ pub const Replicate = struct {
             try gt.?.reserveEval(self.sets.val.len);
         }
 
-        // `ZCHEMPROP_MEMLOG`: memory after every epoch (the checks of long
-        // runs).
-        const memlog = std.c.getenv("ZCHEMPROP_MEMLOG") != null;
+        const memlog = env.memlog;
         var trace: ?*Trace = null;
         if (env.trace) {
             trace = try arena.create(Trace);

@@ -893,6 +893,10 @@ pub fn run(cli: *Cli, args: []const [:0]const u8) !u8 {
     var o: Options = .{};
     if (try parseArgs(cli, args, &o)) return 0;
     const t_start = Io.Clock.Timestamp.now(io, .awake);
+    // The GPU first: when it cannot be used, nothing has been written.
+    var gctx: ?*zp.gpu.Context = null;
+    defer if (gctx) |c| c.deinit();
+    if (o.accelerator == .gpu) gctx = try main.openGpu(cli, "training steps, validation and test predictions on the GPU; reading, featurization, splits, batching, metrics and writing on the CPU");
     var prof_state = zp.profile.Profile.init(io);
     const prof: ?*zp.profile.Profile = if (o.profile) &prof_state else null;
 
@@ -992,12 +996,7 @@ pub fn run(cli: *Cli, args: []const [:0]const u8) !u8 {
 
     const team = try zp.team.Team.init(gpa, io, o.threads);
     defer team.deinit();
-    var gctx: ?*zp.gpu.Context = null;
-    defer if (gctx) |c| c.deinit();
-    if (o.accelerator == .gpu) {
-        gctx = try main.openGpu(cli, "training steps, validation and test predictions on the GPU; reading, featurization, splits, batching, metrics and writing on the CPU");
-        gctx.?.prof = prof;
-    }
+    if (gctx) |c| c.prof = prof;
     var t_train: f64 = 0;
     for (sets, 0..) |s, r| {
         try checkSets(cli, &o, &data, s, r);
@@ -1007,7 +1006,7 @@ pub fn run(cli: *Cli, args: []const [:0]const u8) !u8 {
             Io.Dir.cwd().createDirPath(io, rep_dir) catch |err| return cli.fail("cannot create '{s}': {t}", .{ rep_dir, err });
             try writeSmilesSplits(cli, rep_dir, &o, &tbl, s);
         }
-        var rep = try train.Replicate.init(.{ .gpa = gpa, .arena = arena, .team = team, .log = cli.stderr, .quiet = o.quiet, .trace = o.trace, .prof = prof, .gpu = gctx }, &data, .{ .train = s.train, .val = s.val, .@"test" = s.@"test" }, &settings, r);
+        var rep = try train.Replicate.init(.{ .gpa = gpa, .arena = arena, .team = team, .log = cli.stderr, .quiet = o.quiet, .trace = o.trace, .prof = prof, .gpu = gctx, .memlog = cli.init.environ_map.get("ZCHEMPROP_MEMLOG") != null }, &data, .{ .train = s.train, .val = s.val, .@"test" = s.@"test" }, &settings, r);
         if (rep.stepsPerEpoch() == 0) return cli.fail("batch norm drops the last incomplete batch: {d} training molecules give no batch of {d}", .{ s.train.len, o.batch_size });
         for (0..o.ensemble_size) |j| {
             const model_dir = try std.fmt.allocPrint(arena, "{s}/model_{d}", .{ rep_dir, j });

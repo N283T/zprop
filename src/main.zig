@@ -445,6 +445,10 @@ fn runModels(cli: *Cli, o: *Options) !u8 {
     const gpa = cli.init.gpa;
     const io = cli.init.io;
     const arena = cli.init.arena.allocator();
+    // The GPU first: when it cannot be used, nothing has been written.
+    var gctx: ?*zp.gpu.Context = null;
+    defer if (gctx) |c| c.deinit();
+    if (o.accelerator == .gpu) gctx = try openGpu(cli, "message passing, aggregation and the FFN on the GPU; featurization, batching and the predictor heads on the CPU");
     const models = try loadModels(cli, o);
     defer for (models) |*m| m.deinit();
     var input = try readInput(cli, o);
@@ -487,17 +491,13 @@ fn runModels(cli: *Cli, o: *Options) !u8 {
     const prof: ?*zp.profile.Profile = if (o.profile) &prof_state else null;
     // GPU: the network of every model (weights uploaded once); featurization,
     // batching and the heads on the CPU.
-    var gctx: ?*zp.gpu.Context = null;
-    defer if (gctx) |c| c.deinit();
     var gmodels: []zp.gpu_model.Model = &.{};
     var runner: ?zp.gpu_model.Runner = null;
     defer {
         if (runner) |*r| r.deinit();
         for (gmodels) |*g| g.deinit();
     }
-    if (o.accelerator == .gpu) {
-        const c = try openGpu(cli, "message passing, aggregation and the FFN on the GPU; featurization, batching and the predictor heads on the CPU");
-        gctx = c;
+    if (gctx) |c| {
         c.prof = prof;
         const gm = try arena.alloc(zp.gpu_model.Model, models.len);
         var made: usize = 0;

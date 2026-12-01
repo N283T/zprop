@@ -53,13 +53,100 @@ struct G {
 };
 
 
+// Reads the tiles of op(A) (BM x BK) and op(B) (BK x BN) at k0 into
+// registers: float4 along the contiguous dimension when the whole tile is
+// inside (`full`) and the leading dimension allows it, else element by
+// element with bounds checks (zero outside).
+template <bool TA, bool TB, uint BM, uint BN, uint BK, uint WM, uint WN>
+inline void loadTiles(device const float *A, device const float *B, constant GemmParams &p, uint m0, uint n0,
+                      uint k0, uint k_end, bool full_mn, bool a_vec, bool b_vec, uint tid,
+                      thread float4 *ra, thread float4 *rb) {
+    typedef G<BM, BN, BK, WM, WN> g;
+    const bool full = full_mn && k0 + BK <= k_end;
+    UNROLL for (uint v = 0; v < g::A_VEC; v++) {
+        const uint i = (tid + v * g::THREADS) * 4;
+        float4 x;
+        if (!TA) {
+            const uint m = i / BK, k = i % BK;
+            if (full && a_vec) {
+                x = float4(*(device const packed_float4 *)(A + (ulong)(m0 + m) * p.lda + k0 + k));
+            } else {
+                UNROLL for (uint c = 0; c < 4; c++) {
+                    const uint mm = m0 + m, kk = k0 + k + c;
+                    x[c] = (mm < p.M && kk < k_end) ? A[(ulong)mm * p.lda + kk] : 0.0f;
+                }
+            }
+        } else {
+            const uint m = i % BM, k = i / BM;
+            if (full && a_vec) {
+                x = float4(*(device const packed_float4 *)(A + (ulong)(k0 + k) * p.lda + m0 + m));
+            } else {
+                UNROLL for (uint c = 0; c < 4; c++) {
+                    const uint mm = m0 + m + c, kk = k0 + k;
+                    x[c] = (mm < p.M && kk < k_end) ? A[(ulong)kk * p.lda + mm] : 0.0f;
+                }
+            }
+        }
+        ra[v] = x;
+    }
+    UNROLL for (uint v = 0; v < g::B_VEC; v++) {
+        const uint i = (tid + v * g::THREADS) * 4;
+        float4 x;
+        if (!TB) {
+            const uint k = i / BN, n = i % BN;
+            if (full && b_vec) {
+                x = float4(*(device const packed_float4 *)(B + (ulong)(k0 + k) * p.ldb + n0 + n));
+            } else {
+                UNROLL for (uint c = 0; c < 4; c++) {
+                    const uint kk = k0 + k, nn = n0 + n + c;
+                    x[c] = (kk < k_end && nn < p.N) ? B[(ulong)kk * p.ldb + nn] : 0.0f;
+                }
+            }
+        } else {
+            const uint k = i % BK, n = i / BK;
+            if (full && b_vec) {
+                x = float4(*(device const packed_float4 *)(B + (ulong)(n0 + n) * p.ldb + k0 + k));
+            } else {
+                UNROLL for (uint c = 0; c < 4; c++) {
+                    const uint kk = k0 + k + c, nn = n0 + n;
+                    x[c] = (kk < k_end && nn < p.N) ? B[(ulong)nn * p.ldb + kk] : 0.0f;
+                }
+            }
+        }
+        rb[v] = x;
+    }
+}
+
+// Writes the registers of `loadTiles` into the tiles: A as [m][k] (row
+// stride SA), B as [k][n] (row stride SB).
+template <bool TA, bool TB, uint BM, uint BN, uint BK, uint WM, uint WN>
+inline void storeTiles(threadgroup float *As, threadgroup float *Bs, uint tid, thread float4 *ra, thread float4 *rb) {
+    typedef G<BM, BN, BK, WM, WN> g;
+    UNROLL for (uint v = 0; v < g::A_VEC; v++) {
+        const uint i = (tid + v * g::THREADS) * 4;
+        if (!TA) {
+            *(threadgroup float4 *)(As + (i / BK) * g::SA + i % BK) = ra[v];
+        } else {
+            const uint m = i % BM, k = i / BM;
+            UNROLL for (uint c = 0; c < 4; c++) As[(m + c) * g::SA + k] = ra[v][c];
+        }
+    }
+    UNROLL for (uint v = 0; v < g::B_VEC; v++) {
+        const uint i = (tid + v * g::THREADS) * 4;
+        if (!TB) {
+            *(threadgroup float4 *)(Bs + (i / BN) * g::SB + i % BN) = rb[v];
+        } else {
+            const uint k = i % BK, n = i / BK;
+            UNROLL for (uint c = 0; c < 4; c++) Bs[(k + c) * g::SB + n] = rb[v][c];
+        }
+    }
+}
+
 template <bool TA, bool TB, uint BM, uint BN, uint BK, uint WM, uint WN>
 inline void gemmTile(device const float *A, device const float *B, device float *C, device const float *bias,
                   device float *P, constant GemmParams &p, threadgroup float *mem,
                   uint3 tg, uint tid, uint sg) {
     typedef G<BM, BN, BK, WM, WN> g;
-    threadgroup float *As = mem;
-    threadgroup float *Bs = mem + BM * g::SA;
     const uint m0 = tg.y * BM, n0 = tg.x * BN;
     const uint k_begin = tg.z * p.k_per_split;
     const uint k_end = min(p.K, k_begin + p.k_per_split);
@@ -91,68 +178,19 @@ inline void gemmTile(device const float *A, device const float *B, device float 
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     const bool a_vec = p.lda % 4 == 0;
-    const bool b_vec = (p.ldb % 4 == 0);
+    const bool b_vec = p.ldb % 4 == 0;
+    // Double-buffered tiles: the next tile is read into registers while
+    // the current one is multiplied; one barrier per tile.
+    float4 ra[g::A_VEC], rb[g::B_VEC];
+    loadTiles<TA, TB, BM, BN, BK, WM, WN>(A, B, p, m0, n0, k_begin, k_end, full_mn, a_vec, b_vec, tid, ra, rb);
+    uint buf = 0;
     for (uint k0 = k_begin; k0 < k_end; k0 += BK) {
-        const bool full = full_mn && k0 + BK <= k_end;
-        // A: element (m, k). Contiguous dim: k (TA false) or m (TA true).
-        UNROLL for (uint v = 0; v < g::A_VEC; v++) {
-            const uint i = (tid + v * g::THREADS) * 4;
-            if (!TA) {
-                const uint m = i / BK, k = i % BK;
-                float4 x;
-                if (full && a_vec) {
-                    x = float4(*(device const packed_float4 *)(A + (ulong)(m0 + m) * p.lda + k0 + k));
-                } else {
-                    UNROLL for (uint c = 0; c < 4; c++) {
-                        const uint mm = m0 + m, kk = k0 + k + c;
-                        x[c] = (mm < p.M && kk < k_end) ? A[(ulong)mm * p.lda + kk] : 0.0f;
-                    }
-                }
-                *(threadgroup float4 *)(As + m * g::SA + k) = x;
-            } else {
-                const uint m = i % BM, k = i / BM;
-                float4 x;
-                if (full && a_vec) {
-                    x = float4(*(device const packed_float4 *)(A + (ulong)(k0 + k) * p.lda + m0 + m));
-                } else {
-                    UNROLL for (uint c = 0; c < 4; c++) {
-                        const uint mm = m0 + m + c, kk = k0 + k;
-                        x[c] = (mm < p.M && kk < k_end) ? A[(ulong)kk * p.lda + mm] : 0.0f;
-                    }
-                }
-                UNROLL for (uint c = 0; c < 4; c++) As[(m + c) * g::SA + k] = x[c];
-            }
-        }
-        // B: element (k, n). Contiguous: n (TB false) or k (TB true).
-        UNROLL for (uint v = 0; v < g::B_VEC; v++) {
-            const uint i = (tid + v * g::THREADS) * 4;
-            if (!TB) {
-                const uint k = i / BN, n = i % BN;
-                float4 x;
-                if (full && b_vec) {
-                    x = float4(*(device const packed_float4 *)(B + (ulong)(k0 + k) * p.ldb + n0 + n));
-                } else {
-                    UNROLL for (uint c = 0; c < 4; c++) {
-                        const uint kk = k0 + k, nn = n0 + n + c;
-                        x[c] = (kk < k_end && nn < p.N) ? B[(ulong)kk * p.ldb + nn] : 0.0f;
-                    }
-                }
-                *(threadgroup float4 *)(Bs + k * g::SB + n) = x;
-            } else {
-                const uint k = i % BK, n = i / BK;
-                float4 x;
-                if (full && b_vec) {
-                    x = float4(*(device const packed_float4 *)(B + (ulong)(n0 + n) * p.ldb + k0 + k));
-                } else {
-                    UNROLL for (uint c = 0; c < 4; c++) {
-                        const uint kk = k0 + k + c, nn = n0 + n;
-                        x[c] = (kk < k_end && nn < p.N) ? B[(ulong)nn * p.ldb + kk] : 0.0f;
-                    }
-                }
-                UNROLL for (uint c = 0; c < 4; c++) Bs[(k + c) * g::SB + n] = x[c];
-            }
-        }
+        threadgroup float *As = mem + buf * g::MEM;
+        threadgroup float *Bs = As + BM * g::SA;
+        storeTiles<TA, TB, BM, BN, BK, WM, WN>(As, Bs, tid, ra, rb);
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (k0 + BK < k_end)
+            loadTiles<TA, TB, BM, BN, BK, WM, WN>(A, B, p, m0, n0, k0 + BK, k_end, full_mn, a_vec, b_vec, tid, ra, rb);
         UNROLL for (uint kk = 0; kk < BK; kk += 8) {
             simdgroup_float8x8 a[g::TM], b[g::TN];
             UNROLL for (uint i = 0; i < g::TM; i++) simdgroup_load(a[i], As + (sm + i * 8) * g::SA + kk, g::SA);
@@ -160,8 +198,9 @@ inline void gemmTile(device const float *A, device const float *B, device float 
             UNROLL for (uint i = 0; i < g::TM; i++) UNROLL for (uint j = 0; j < g::TN; j++)
                 simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        buf ^= 1;
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     // Store: direct when inside, else through 8 x 8 staging.
     device float *out = split ? P + (ulong)tg.z * p.M * p.N : C;
     const uint ldo = split ? p.N : p.ldc;
@@ -188,7 +227,7 @@ inline void gemmTile(device const float *A, device const float *B, device float 
                      device float *P [[buffer(4)]], constant GemmParams &p [[buffer(5)]],           \
                      uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
                      uint sg [[simdgroup_index_in_threadgroup]]) {                                  \
-        threadgroup float mem[G<64, 64, 16, 2, 2>::MEM];                                           \
+        threadgroup float mem[2 * G<64, 64, 16, 2, 2>::MEM];                                           \
         gemmTile<TA, TB, 64, 64, 16, 2, 2>(A, B, C, bias, P, p, mem, tg, tid, sg);                  \
     }
 

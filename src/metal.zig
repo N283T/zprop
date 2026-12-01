@@ -62,8 +62,6 @@ pub const Diag = struct {
     }
 };
 
-pub var fast_math = false;
-
 pub const Size = extern struct { width: usize, height: usize = 1, depth: usize = 1 };
 
 /// The Objective-C runtime and the Metal entry points, loaded once.
@@ -281,7 +279,7 @@ pub const Device = struct {
             return error.MetalUnavailable;
         };
         defer release(opts);
-        send(fn (Id, Sel, bool) callconv(.c) void)(opts, sel("setFastMathEnabled:"), fast_math);
+        send(fn (Id, Sel, bool) callconv(.c) void)(opts, sel("setFastMathEnabled:"), false);
         const src = nsString(source.ptr) orelse {
             diag.set("cannot make an NSString of the shader source", .{});
             return error.ShaderCompileFailed;
