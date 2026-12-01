@@ -2,8 +2,7 @@
 //
 // Each threadgroup (4 simdgroups, 2 x 2) computes a 64 x 64 tile of C over
 // a range of k (all of k, or one split of it). Per 16 k, tiles of op(A)
-// (64 x 16) and op(B) (16 x 64) are staged in threadgroup memory (rows
-// padded by 4 floats), read from device memory as float4 where the whole
+// (64 x 16) and op(B) (16 x 64) are staged in threadgroup memory, read from device memory as float4 where the whole
 // tile lies inside the matrices and the leading dimension allows it, else
 // element by element with bounds checks (zero outside). Results go
 // straight to C for a tile inside it, else through an 8 x 8 staging area
@@ -40,15 +39,20 @@ struct GemmParams {
 
 template <uint BM, uint BN, uint BK, uint WM, uint WN>
 struct G {
+    // No padding of the tile rows: it made no measurable difference, and
+    // the kernel's 16 KB of threadgroup memory (two tiles of each, double
+    // buffered) must stay at most half of the 32 KB limit, because Metal's
+    // shader validation doubles it.
+    enum : uint { PAD = 0 };
     enum : uint {
         THREADS = 32 * WM * WN,
         TM = BM / WM / 8,
         TN = BN / WN / 8,
-        SA = BK + 4,
-        SB = BN + 4,
+        SA = BK + PAD,
+        SB = BN + PAD,
         A_VEC = BM * BK / 4 / (32 * WM * WN),
         B_VEC = BK * BN / 4 / (32 * WM * WN),
-        MEM = BM * (BK + 4) + BK * (BN + 4),
+        MEM = BM * (BK + PAD) + BK * (BN + PAD),
     };
 };
 

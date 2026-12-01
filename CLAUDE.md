@@ -201,7 +201,8 @@ type (`7 + @min(x, 6)` is a `u3` and overflows): cast first.
   depend on its batch). Loops over simdgroup-matrix fragments must be fully
   unrolled (`UNROLL`; otherwise the fragments spill and products run four
   times slower). Bind every argument of a kernel even when unused (Metal's
-  validation requires it). `fp contract(off)`: the CPU code never fuses a
+  validation requires it). Keep a kernel's threadgroup memory at most 16 KB:
+shader validation doubles it and the limit is 32 KB. `fp contract(off)`: the CPU code never fuses a
   multiply and an add, so neither do the kernels.
 - Python scripts are the test oracle only (`uv run`, chemprop from the
   local checkout); they must pass ruff format, ruff check and ty check.
