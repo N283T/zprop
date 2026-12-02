@@ -22,7 +22,7 @@ const Team = @import("team.zig").Team;
 const rng = @import("rng.zig");
 const profile = @import("profile.zig");
 
-/// chemprop's `--activation` choices that zchemprop trains.
+/// chemprop's `--activation` choices that zprop trains.
 pub const Activation = union(enum) {
     relu,
     leaky_relu: f32,

@@ -187,7 +187,7 @@ pub const Diagnostic = struct {
 };
 
 pub const LoadError = error{
-    /// The file is a chemprop model zchemprop does not implement (the
+    /// The file is a chemprop model zprop does not implement (the
     /// diagnostic names the feature).
     UnsupportedModel,
     /// The file is not a valid chemprop v2 model (missing or inconsistent
@@ -405,7 +405,7 @@ const Loader = struct {
 
     /// A float attribute of a pickled activation module: from its state
     /// (`torch.save` of the module), or the first argument of the call
-    /// that built it (`LeakyReLU(0.01)`, as zchemprop writes it).
+    /// that built it (`LeakyReLU(0.01)`, as zprop writes it).
     fn moduleFloat(self: *Loader, o: *pickle.Object, comptime where: []const u8, key: []const u8) LoadError!f64 {
         if (o.state) |state| return self.float(state, where, key, null);
         if (!o.newobj) if (o.args.sequence()) |args| if (args.len == 1) return switch (args[0]) {
@@ -556,7 +556,7 @@ const Loader = struct {
             if (self.used.contains(key)) continue;
             if (std.mem.startsWith(u8, key, "metrics.") or std.mem.startsWith(u8, key, "predictor.criterion.")) continue;
             if (std.mem.startsWith(u8, key, "predictor.output_transform.") and !model.predictor.unscales()) continue;
-            return self.unsupported("state dict entry '{s}' belongs to nothing zchemprop implements", .{key});
+            return self.unsupported("state dict entry '{s}' belongs to nothing zprop implements", .{key});
         }
 
         model.output_columns = try self.outputColumns(root);

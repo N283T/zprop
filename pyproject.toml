@@ -1,7 +1,7 @@
 [project]
-name = "zchemprop-oracle"
+name = "zprop-oracle"
 version = "0"
-description = "Test oracle for zchemprop: chemprop (Python) from a local checkout. Not a runtime dependency."
+description = "Test oracle for zprop: chemprop (Python) from a local checkout. Not a runtime dependency."
 requires-python = ">=3.12,<3.14"
 dependencies = ["chemprop", "rdkit==2026.9.2"]
 

@@ -1,6 +1,6 @@
-//! `zchemprop train`: chemprop's `train` command for single-molecule
+//! `zprop train`: chemprop's `train` command for single-molecule
 //! regression, binary classification and multiclass models. Option names
-//! are chemprop's; options zchemprop does not implement are refused by
+//! are chemprop's; options zprop does not implement are refused by
 //! name, never ignored.
 //!
 //! Outputs follow chemprop's layout:
@@ -18,7 +18,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const zchem = @import("zchem");
-const zp = @import("zchemprop");
+const zp = @import("zprop");
 const featurize = zp.featurize;
 const net = zp.net;
 const train = zp.train;
@@ -29,7 +29,7 @@ const main = @import("main.zig");
 const Cli = main.Cli;
 
 pub const usage =
-    \\usage: zchemprop train -i DATA.csv [OPTIONS]
+    \\usage: zprop train -i DATA.csv [OPTIONS]
     \\
     \\Trains chemprop v2 models (single molecules; regression, classification,
     \\multiclass) as `chemprop train` does, with chemprop's option names.
@@ -92,7 +92,7 @@ pub const usage =
     \\
 ;
 
-/// chemprop `train` options with an effect zchemprop does not implement.
+/// chemprop `train` options with an effect zprop does not implement.
 const refused = [_][]const u8{
     "--logfile",                         "--log",                             "-v",
     "-r",                                "--reaction-columns",                "--rxn-mode",
@@ -370,7 +370,7 @@ fn parseArgs(cli: *Cli, args: []const [:0]const u8, o: *Options) !bool {
         } else if (eqlAny(a, &.{ "-t", "--threads" })) {
             const v = try value(cli, args, &i, a);
             o.threads = std.fmt.parseInt(usize, v, 10) catch
-                return cli.fail("bad thread count '{s}' (zchemprop's -t is --threads; chemprop's -t is --task-type here)", .{v});
+                return cli.fail("bad thread count '{s}' (zprop's -t is --threads; chemprop's -t is --task-type here)", .{v});
         } else if (eqlAny(a, &.{"-q"})) {
             o.quiet = true;
         } else if (eqlAny(a, &.{"--timing"})) {
@@ -384,7 +384,7 @@ fn parseArgs(cli: *Cli, args: []const [:0]const u8, o: *Options) !bool {
         } else if (eqlAny(a, &.{"--perturb-init"})) {
             o.perturb_init = try parseUsize(cli, try value(cli, args, &i, a), a, 0, std.math.maxInt(u32));
         } else if (eqlAny(a, &.{ "--remove-checkpoints", "--no-cache" })) {
-            // No effect: zchemprop writes no checkpoints and always keeps
+            // No effect: zprop writes no checkpoints and always keeps
             // the featurized molecules.
         } else if (eqlAny(a, &.{"--accelerator"})) {
             o.accelerator = try main.parseAccelerator(cli, try value(cli, args, &i, a));
@@ -393,9 +393,9 @@ fn parseArgs(cli: *Cli, args: []const [:0]const u8, o: *Options) !bool {
         } else if (eqlAny(a, &.{ "-n", "--num-workers" })) {
             _ = try value(cli, args, &i, a);
         } else if (eqlAny(a, &refused)) {
-            return cli.fail("{s} is not supported by zchemprop train", .{a});
+            return cli.fail("{s} is not supported by zprop train", .{a});
         } else {
-            return cli.fail("unknown option '{s}' (see zchemprop train --help)", .{a});
+            return cli.fail("unknown option '{s}' (see zprop train --help)", .{a});
         }
     }
     if (o.data_path == null) return cli.fail("missing -i/--data-path", .{});
@@ -723,7 +723,7 @@ fn writeConfig(cli: *Cli, dir: []const u8, o: *const Options, seed: u64, seed_dr
     try out.create(cli, try std.fs.path.join(cli.init.arena.allocator(), &.{ dir, "config.toml" }));
     errdefer out.abort();
     const w = &out.writer.interface;
-    try w.print("# zchemprop train\ndata-path = [\"{s}\"]\n", .{o.data_path.?});
+    try w.print("# zprop train\ndata-path = [\"{s}\"]\n", .{o.data_path.?});
     try w.print("smiles-columns = [\"{s}\"]\ntarget-columns = [", .{tbl.smiles_name});
     for (tbl.target_names, 0..) |n, k| try w.print("{s}\"{s}\"", .{ if (k > 0) ", " else "", n });
     try w.writeAll("]\n");
@@ -750,7 +750,7 @@ fn writeConfig(cli: *Cli, dir: []const u8, o: *const Options, seed: u64, seed_dr
     if (o.splits_column) |c| try w.print("splits-column = \"{s}\"\n", .{c});
     if (o.splits_file) |c| try w.print("splits-file = \"{s}\"\n", .{c});
     try w.print("data-seed = {d}\npytorch-seed = {d}\n", .{ o.data_seed, seed });
-    if (seed_drawn) try w.writeAll("# pytorch-seed was not given; zchemprop drew it\n");
+    if (seed_drawn) try w.writeAll("# pytorch-seed was not given; zprop drew it\n");
     if (o.metrics) |ms| {
         try w.writeAll("metrics = [");
         for (ms, 0..) |m, k| try w.print("{s}\"{s}\"", .{ if (k > 0) ", " else "", m.name() });
@@ -922,7 +922,7 @@ pub fn run(cli: *Cli, args: []const [:0]const u8) !u8 {
     for (metrics) |m| if (!m.fitsTask(o.task)) return cli.fail("--metrics {s} does not apply to --task-type {t}", .{ m.name(), o.task });
     var tracking: train.Tracking = .val_loss;
     if (o.tracking) |tm| if (!std.mem.eql(u8, tm, "val_loss")) {
-        const m = Metric.parse(tm) orelse return cli.fail("--tracking-metric {s}: not a metric zchemprop knows", .{tm});
+        const m = Metric.parse(tm) orelse return cli.fail("--tracking-metric {s}: not a metric zprop knows", .{tm});
         if (std.mem.indexOfScalar(Metric, metrics, m) == null) return cli.fail("--tracking-metric {s} must be one of --metrics (or val_loss)", .{tm});
         tracking = .{ .metric = m };
     };
@@ -937,7 +937,7 @@ pub fn run(cli: *Cli, args: []const [:0]const u8) !u8 {
     zp.profile.stop(prof, .featurize, t_featp);
 
     // The seed: chemprop draws one when none is given (and its runs are
-    // then not reproducible); zchemprop draws one too, prints and records it.
+    // then not reproducible); zprop draws one too, prints and records it.
     var seed_drawn = false;
     const seed: u64 = o.pytorch_seed orelse blk: {
         var b: [8]u8 = undefined;
@@ -945,7 +945,7 @@ pub fn run(cli: *Cli, args: []const [:0]const u8) !u8 {
         seed_drawn = true;
         break :blk std.mem.readInt(u64, &b, .little) >> 33;
     };
-    if (seed_drawn) try cli.stderr.print("zchemprop: --pytorch-seed not given; using {d}\n", .{seed});
+    if (seed_drawn) try cli.stderr.print("zprop: --pytorch-seed not given; using {d}\n", .{seed});
 
     const out_dir = o.output_dir orelse blk: {
         const path = o.data_path.?;
@@ -1007,12 +1007,12 @@ pub fn run(cli: *Cli, args: []const [:0]const u8) !u8 {
     for (sets, 0..) |s, r| {
         try checkSets(cli, &o, &data, s, r);
         const rep_dir = if (o.num_replicates > 1) try std.fmt.allocPrint(arena, "{s}/replicate_{d}", .{ out_dir, r }) else out_dir;
-        if (!o.quiet) try cli.stderr.print("zchemprop: replicate {d}: train/val/test sizes {d}/{d}/{d}\n", .{ r, s.train.len, s.val.len, s.@"test".len });
+        if (!o.quiet) try cli.stderr.print("zprop: replicate {d}: train/val/test sizes {d}/{d}/{d}\n", .{ r, s.train.len, s.val.len, s.@"test".len });
         if (o.save_smiles_splits) {
             Io.Dir.cwd().createDirPath(io, rep_dir) catch |err| return cli.fail("cannot create '{s}': {t}", .{ rep_dir, err });
             try writeSmilesSplits(cli, rep_dir, &o, &tbl, s);
         }
-        var rep = try train.Replicate.init(.{ .gpa = gpa, .arena = arena, .team = team, .log = cli.stderr, .quiet = o.quiet, .trace = o.trace, .prof = prof, .gpu = gctx, .memlog = cli.init.environ_map.get("ZCHEMPROP_MEMLOG") != null }, &data, .{ .train = s.train, .val = s.val, .@"test" = s.@"test" }, &settings, r);
+        var rep = try train.Replicate.init(.{ .gpa = gpa, .arena = arena, .team = team, .log = cli.stderr, .quiet = o.quiet, .trace = o.trace, .prof = prof, .gpu = gctx, .memlog = cli.init.environ_map.get("ZPROP_MEMLOG") != null }, &data, .{ .train = s.train, .val = s.val, .@"test" = s.@"test" }, &settings, r);
         if (rep.stepsPerEpoch() == 0) return cli.fail("batch norm drops the last incomplete batch: {d} training molecules give no batch of {d}", .{ s.train.len, o.batch_size });
         for (0..o.ensemble_size) |j| {
             const model_dir = try std.fmt.allocPrint(arena, "{s}/model_{d}", .{ rep_dir, j });
@@ -1031,16 +1031,16 @@ pub fn run(cli: *Cli, args: []const [:0]const u8) !u8 {
             if (s.@"test".len > 0) {
                 try writeTestPredictions(cli, model_dir, &o, &tbl, s.@"test", res.test_preds);
                 for (metrics, res.test_scores, res.test_task_scores) |m, v, per| {
-                    try cli.stderr.print("zchemprop: model {d}: test/{s}: {d}\n", .{ j, m.name(), v });
+                    try cli.stderr.print("zprop: model {d}: test/{s}: {d}\n", .{ j, m.name(), v });
                     if (o.show_individual) for (per, tbl.target_names) |x, name| {
-                        try cli.stderr.print("zchemprop: model {d}: test/{s}/{s}: {d}\n", .{ j, name, m.name(), x });
+                        try cli.stderr.print("zprop: model {d}: test/{s}/{s}: {d}\n", .{ j, name, m.name(), x });
                     };
                 }
             }
-            if (!o.quiet) try cli.stderr.print("zchemprop: best epoch {d}; model written to '{s}/best.pt'\n", .{ res.best_epoch, model_dir });
+            if (!o.quiet) try cli.stderr.print("zprop: best epoch {d}; model written to '{s}/best.pt'\n", .{ res.best_epoch, model_dir });
         }
     }
-    if (o.timing) try cli.stderr.print("zchemprop: {d} molecules, {d} threads: featurization {d:.3} s, training {d:.3} s, total {d:.3} s\n", .{ n, team.count(), t_feat, t_train, main.secondsSince(io, t_start) });
+    if (o.timing) try cli.stderr.print("zprop: {d} molecules, {d} threads: featurization {d:.3} s, training {d:.3} s, total {d:.3} s\n", .{ n, team.count(), t_feat, t_train, main.secondsSince(io, t_start) });
     if (prof) |p| try p.report(cli.stderr);
     if (gctx) |c| try c.reportKernelTimes(cli.stderr);
     return 0;
@@ -1055,7 +1055,7 @@ fn checkSets(cli: *Cli, o: *const Options, data: *const train.Dataset, s: Replic
         for (s.train) |row| present += @intFromBool(!std.math.isNan(data.y[row * t + k]));
         if (present == 0) {
             if (o.task == .regression) return cli.fail("replicate {d}: task {d} has no value in the training set (its scaling is undefined)", .{ r, k });
-            try cli.stderr.print("zchemprop: warning: replicate {d}: task {d} has no value in the training set\n", .{ r, k });
+            try cli.stderr.print("zprop: warning: replicate {d}: task {d} has no value in the training set\n", .{ r, k });
         }
     }
     if (s.val.len > 0) {

@@ -1,5 +1,5 @@
 //! The random number generators chemprop's training draws from, bit for
-//! bit, and the one zchemprop uses for dropout.
+//! bit, and the one zprop uses for dropout.
 //!
 //! - `Mt19937`: the Mersenne Twister with Matsumoto and Nishimura's
 //!   `init_genrand` seeding. numpy's legacy `RandomState(seed)` (scikit-learn

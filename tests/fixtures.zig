@@ -5,7 +5,7 @@
 //! never crashes.
 
 const std = @import("std");
-const zp = @import("zchemprop");
+const zp = @import("zprop");
 const data = @import("fixtures/data.zig");
 const model_mod = zp.model;
 const featurize = zp.featurize;
@@ -35,7 +35,7 @@ fn expectClose(expected: []const u8, got: []const f32, what: []const u8, smiles:
         try testing.expect(i < got.len);
         const g: f64 = got[i];
         if (@abs(e - g) > 1e-5 + 1e-4 * @abs(e)) {
-            std.debug.print("{s} {s} value {d}: chemprop {d}, zchemprop {d}\n", .{ what, smiles, i, e, g });
+            std.debug.print("{s} {s} value {d}: chemprop {d}, zprop {d}\n", .{ what, smiles, i, e, g });
             return error.TestExpectedApproxEqAbs;
         }
     }

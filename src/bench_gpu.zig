@@ -2,7 +2,7 @@
 //! their largest difference from the CPU product.
 
 const std = @import("std");
-const zp = @import("zchemprop");
+const zp = @import("zprop");
 const gpu = zp.gpu;
 const gemm = zp.gemm;
 

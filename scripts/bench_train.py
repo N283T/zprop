@@ -1,10 +1,10 @@
-"""Wall-clock time of training: `zchemprop train` against `chemprop train
+"""Wall-clock time of training: `zprop train` against `chemprop train
 --accelerator cpu`, the same command (data, model, epochs, seeds) for both.
 
 Each run is the whole command (start-up, reading, featurization, training,
 validation, test predictions, writing), best of ``--repeat``. chemprop runs
 single-threaded (``OMP_NUM_THREADS=1`` and ``VECLIB_MAXIMUM_THREADS=1``) and
-with torch's default thread count; zchemprop with the given ``-t`` values.
+with torch's default thread count; zprop with the given ``-t`` values.
 The data are ChEMBL molecules with RDKit's Crippen logP as the target.
 
 Usage::
@@ -29,7 +29,7 @@ from rdkit.Chem import rdMolDescriptors
 
 ROOT = Path(__file__).resolve().parent.parent
 CHEMBL = ROOT.parent / "zchem/work/chembl_20k.smi"
-ZCHEMPROP = ROOT / "zig-out/bin/zchemprop"
+ZPROP = ROOT / "zig-out/bin/zprop"
 CHEMPROP = ROOT / ".venv/bin/chemprop"
 MODELS = {
     "default (d_h 300, FFN 300)": [],
@@ -90,7 +90,7 @@ def main() -> int:
     models = [list(MODELS.items())[int(i)] for i in args.models.split(",")]
     print(f"{os.cpu_count()} logical CPUs; {args.epochs} epochs (warm-up 2), batch 64, seed 0")
     header = "| molecules | model | chemprop 1 thread | chemprop default threads | " + " | ".join(
-        f"zchemprop -t {t}" for t in threads
+        f"zprop -t {t}" for t in threads
     )
     print(header + " |")
     print("|" + "---|" * (4 + len(threads)))
@@ -109,7 +109,7 @@ def main() -> int:
             cd = timed(cp, dict(os.environ), out, args.repeat)
             cells += [f"{c1:.1f} s", f"{cd:.1f} s"]
             for t in threads:
-                zp = [str(ZCHEMPROP), "train", "-i", str(data), "-o", str(out), "-q", "-t", str(t)]
+                zp = [str(ZPROP), "train", "-i", str(data), "-o", str(out), "-q", "-t", str(t)]
                 z = timed([*zp, *common], dict(os.environ), out, args.repeat)
                 cells.append(f"{z:.1f} s ({c1 / z:.1f}x)")
             print(f"| {n} | {name} | " + " | ".join(cells) + " |", flush=True)

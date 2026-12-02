@@ -42,7 +42,7 @@ pub const Metric = enum {
     /// Whether checkpointing and early stopping keep the largest value.
     /// chemprop's `prc` has `higher_is_better = None`, which it reads as
     /// "smaller is better" and so keeps the epoch with the worst PR AUC;
-    /// zchemprop keeps the best one (a deliberate difference).
+    /// zprop keeps the best one (a deliberate difference).
     pub fn higherIsBetter(self: Metric) bool {
         return switch (self) {
             .mse, .mae, .rmse => false,
@@ -270,7 +270,7 @@ fn binaryMcc(d: Data, k: usize) f64 {
 /// takes the sample count as the sum of the predicted probabilities, so a
 /// task whose predictions all fall in one class gives 0 / 0 or a quotient of
 /// rounding errors depending on how they round (seen: 0 and NaN for the
-/// same predictions); zchemprop uses the exact count, which gives 0 there
+/// same predictions); zprop uses the exact count, which gives 0 there
 /// and differs elsewhere by the rounding of the probabilities only.
 fn multiclassMcc(d: Data, k: usize) f64 {
     const K = d.k;

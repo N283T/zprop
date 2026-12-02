@@ -1,7 +1,7 @@
-"""Differential test of zchemprop's molecule graphs against chemprop's featurizer.
+"""Differential test of zprop's molecule graphs against chemprop's featurizer.
 
 For every SMILES of the input files (one per line, first field) and every atom
-featurizer mode, chemprop (with RDKit) and ``zchemprop featurize`` build the
+featurizer mode, chemprop (with RDKit) and ``zprop featurize`` build the
 ``MolGraph`` (V, E, edge_index, rev_edge_index); the script compares them
 exactly and sorts every mismatch into a class:
 
@@ -15,7 +15,7 @@ exactly and sorts every mismatch into a class:
 
 A molecule can be in several classes. ``chiral_tag`` mismatches where zchem
 says 0 and RDKit not are listed apart as ``chiral_tag_dropped``. Neither is
-expected: zchemprop takes RDKit's marks from zchem
+expected: zprop takes RDKit's marks from zchem
 (``ParseOptions.rdkit_chiral_tags``), not the ones zchem keeps itself
 (zchem drops the redundant marks of achiral cages and spiro centres, see
 zchem's ``docs/rdkit-differences.md``). Molecules with an element outside the organic
@@ -153,7 +153,7 @@ def ints(text: str) -> np.ndarray:
     return np.array([int(x) for x in text.split(",")] if text else [], dtype=np.int64)
 
 
-def zchemprop_graphs(
+def zprop_graphs(
     binary: str, path: Path, mode: str, d_v: int, d_e: int, n: int, flags: list[str]
 ) -> list:
     res = subprocess.run(
@@ -179,7 +179,7 @@ def zchemprop_graphs(
 
 
 def z_organic(z, mode: str) -> bool:
-    """Whether zchemprop's graph has only organic elements (from its atomic
+    """Whether zprop's graph has only organic elements (from its atomic
     number block; V1's covers every element up to 100)."""
     if z is None or isinstance(z[0], str):
         return True
@@ -260,7 +260,7 @@ def main() -> int:
     ap.add_argument("--modes", default=",".join(MODES))
     ap.add_argument("--organic", action="store_true", help="only molecules of organic elements")
     ap.add_argument("--limit", type=int, default=None)
-    ap.add_argument("--zchemprop", default="zig-out/bin/zchemprop")
+    ap.add_argument("--zprop", default="zig-out/bin/zprop")
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
     ap.add_argument("--details", type=Path, default=Path("work/compare"))
     ap.add_argument("--keep-h", action="store_true", help="make_mol(keep_h=True)")
@@ -276,7 +276,7 @@ def main() -> int:
     for path in args.files:
         smiles = read_smiles(path, args.limit)
         if args.organic or args.limit is not None:
-            # zchemprop reads the same subset from a file of its own.
+            # zprop reads the same subset from a file of its own.
             sub = args.details / f"{path.stem}.input.smi"
             if args.organic:
                 keep = []
@@ -294,7 +294,7 @@ def main() -> int:
             d_v = len(fz)
             d_e = 2 if mode == "rigr" else len(MultiHotBondFeaturizer())
             rd = chemprop_graphs(smiles, mode, args.jobs, mol_options)
-            z = zchemprop_graphs(args.zchemprop, zpath, mode, d_v, d_e, len(smiles), flags)
+            z = zprop_graphs(args.zprop, zpath, mode, d_v, d_e, len(smiles), flags)
             counts: collections.Counter[str] = collections.Counter()
             metal_counts: collections.Counter[str] = collections.Counter()
             detail_path = args.details / f"featurize_{path.stem}_{mode}{tag}.tsv"

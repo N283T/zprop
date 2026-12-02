@@ -1,8 +1,8 @@
-"""`zchemprop train` against `chemprop train` (CPU, --pytorch-seed given).
+"""`zprop train` against `chemprop train` (CPU, --pytorch-seed given).
 
 For every case the script runs chemprop through ``train_harness.py`` twice,
 once as is and once with every initial weight moved by one ulp up or down
-(random signs), and zchemprop twice (all threads and one thread), then checks:
+(random signs), and zprop twice (all threads and one thread), then checks:
 
 - splits.json, the initial weights (bit for bit), the batch order of every
   epoch and the learning rate of every step (exact up to libm's pow);
@@ -10,23 +10,23 @@ once as is and once with every initial weight moved by one ulp up or down
   weights, the test predictions and the test metrics: within a tolerance
   derived from chemprop itself (below);
 - the best epoch;
-- that chemprop loads zchemprop's best.pt (strict) and predicts what zchemprop
-  wrote, and that ``zchemprop predict`` on chemprop's best.pt gives chemprop's
+- that chemprop loads zprop's best.pt (strict) and predicts what zprop
+  wrote, and that ``zprop predict`` on chemprop's best.pt gives chemprop's
   test predictions;
-- that zchemprop's outputs are byte-identical for both thread counts.
+- that zprop's outputs are byte-identical for both thread counts.
 
 Tolerance. A float32 training run is sensitive to rounding: any change in
 the rounding of its arithmetic (a summation order, one ulp of one weight)
 is amplified, slowly at first, and at times abruptly when a discrete event
 (a unit crossing an activation's kink, a selection between near-equal
-values) goes the other way. zchemprop's products and chemprop's (from
+values) goes the other way. zprop's products and chemprop's (from
 Accelerate) round differently, so the two runs drift apart in the same way.
 The tolerance is measured, per case and per quantity, from two runs that
 differ only in rounding: chemprop with its matrix products computed in
 float64 (``train_harness.py --f64-linear``; the difference is exactly
-chemprop's own product rounding) and zchemprop started with every initial
+chemprop's own product rounding) and zprop started with every initial
 weight one ulp away (``--perturb-init``). With ``cal`` the larger of the two
-deviations, a quantity passes when zchemprop's deviation from chemprop is
+deviations, a quantity passes when zprop's deviation from chemprop is
 ``dev_z <= K * cal + floor`` with ``K = 3`` (two samples of a random
 process, so a small factor rather than 1); the floors (1e-6 relative for
 losses and metrics, 1e-5 for predictions) cover quantities neither
@@ -42,7 +42,7 @@ Usage::
 The scaffold-balanced split is checked separately (``--cases scaffold``):
 RDKit 2026.09.2's MurckoDecompose raises in chemprop's environment, so
 astartes' scaffold split runs on RDKit 2025.9.1 in a child process (uv) and
-its partition is compared with zchemprop's splits.json.
+its partition is compared with zprop's splits.json.
 """
 
 from __future__ import annotations
@@ -64,7 +64,7 @@ import torch
 ROOT = Path(__file__).resolve().parent.parent
 CHEMPROP_DATA = Path.home() / "ghq/github.com/chemprop/chemprop/tests/data"
 CHEMBL = ROOT.parent / "zchem/work/chembl_20k.smi"
-ZCHEMPROP = ROOT / "zig-out/bin/zchemprop"
+ZPROP = ROOT / "zig-out/bin/zprop"
 HARNESS = ROOT / "scripts/train_harness.py"
 K = 3.0
 
@@ -260,7 +260,7 @@ def prepare_data(work: Path) -> dict[str, Path]:
 
 
 def chemprop_args(case: Case) -> list[str]:
-    """zchemprop's --task-type is chemprop's -t."""
+    """zprop's --task-type is chemprop's -t."""
     args = []
     for a in case.args:
         args.append(a)
@@ -285,16 +285,16 @@ def run_chemprop(case: Case, data: Path, out: Path, calibrate: bool) -> dict:
     return t
 
 
-def run_zchemprop(case: Case, data: Path, out: Path, threads: int, perturb: bool = False) -> str:
+def run_zprop(case: Case, data: Path, out: Path, threads: int, perturb: bool = False) -> str:
     if out.exists():
         shutil.rmtree(out)
-    cmd = [str(ZCHEMPROP), "train", "-i", str(data), "-o", str(out), "--pytorch-seed", "42"]
+    cmd = [str(ZPROP), "train", "-i", str(data), "-o", str(out), "--pytorch-seed", "42"]
     cmd += ["--trace", "-t", str(threads), *case.args]
     if perturb:
         cmd += ["--perturb-init", "1"]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
-        raise RuntimeError(f"zchemprop failed ({case.name}):\n{r.stderr[-3000:]}")
+        raise RuntimeError(f"zprop failed ({case.name}):\n{r.stderr[-3000:]}")
     return r.stderr
 
 
@@ -314,7 +314,7 @@ class Check:
     floor: float = 0.0
     exact: bool = False
     note: str = ""
-    # zchemprop against itself started one ulp away.
+    # zprop against itself started one ulp away.
     dev_u: float | None = None
 
     @property
@@ -411,13 +411,13 @@ def compare(case: Case, data: Path, work: Path) -> list[Check]:
     base.mkdir(parents=True, exist_ok=True)
     c = run_chemprop(case, data, base / "chemprop", False)
     cp = run_chemprop(case, data, base / "chemprop_f64", True)
-    zlog = run_zchemprop(case, data, base / "zchemprop", 0)
-    run_zchemprop(case, data, base / "zchemprop_t1", 1)
-    ulog = run_zchemprop(case, data, base / "zchemprop_ulp", 0, perturb=True)
+    zlog = run_zprop(case, data, base / "zprop", 0)
+    run_zprop(case, data, base / "zprop_t1", 1)
+    ulog = run_zprop(case, data, base / "zprop_ulp", 0, perturb=True)
     checks: list[Check] = []
     task = task_of(case)
     cdir, pdir, zdir, z1dir, udir = (
-        base / x for x in ("chemprop", "chemprop_f64", "zchemprop", "zchemprop_t1", "zchemprop_ulp")
+        base / x for x in ("chemprop", "chemprop_f64", "zprop", "zprop_t1", "zprop_ulp")
     )
 
     # Thread independence: every output file byte for byte.
@@ -560,7 +560,7 @@ def compare(case: Case, data: Path, work: Path) -> list[Check]:
             mine = mine if task == "multiclass" else mine.reshape(len(smiles), -1)
             checks.append(
                 Check(
-                    f"{tag}: chemprop on zchemprop's best.pt vs zchemprop (max rel)",
+                    f"{tag}: chemprop on zprop's best.pt vs zprop (max rel)",
                     rel(mine, pz) if task != "classification" else float(np.abs(mine - pz).max()),
                     floor=1e-5,
                     exact=True,
@@ -569,7 +569,7 @@ def compare(case: Case, data: Path, work: Path) -> list[Check]:
             zp = base / f"zpredict_{j}.csv"
             subprocess.run(
                 [
-                    str(ZCHEMPROP),
+                    str(ZPROP),
                     "predict",
                     "-i",
                     str(cm / "test_predictions.csv"),
@@ -587,7 +587,7 @@ def compare(case: Case, data: Path, work: Path) -> list[Check]:
             got = zpv.iloc[:, -ncol:].to_numpy(np.float64).reshape(pc.shape)
             checks.append(
                 Check(
-                    f"{tag}: zchemprop predict on chemprop's best.pt (max |diff| / max |pred|)",
+                    f"{tag}: zprop predict on chemprop's best.pt (max |diff| / max |pred|)",
                     float(np.abs(got - pc).max()) / scale,
                     floor=1e-5,
                     exact=True,
@@ -713,7 +713,7 @@ def scaffold_checks(data: dict[str, Path], work: Path) -> list[Check]:
                     shutil.rmtree(zd)
                 z = subprocess.run(
                     [
-                        str(ZCHEMPROP),
+                        str(ZPROP),
                         "train",
                         "-i",
                         str(path),
@@ -740,9 +740,7 @@ def scaffold_checks(data: dict[str, Path], work: Path) -> list[Check]:
                 )
                 if z.returncode != 0:
                     checks.append(
-                        Check(
-                            f"scaffold zchemprop failed {name}: {z.stderr[-300:]}", 1.0, exact=True
-                        )
+                        Check(f"scaffold zprop failed {name}: {z.stderr[-300:]}", 1.0, exact=True)
                     )
                     continue
                 mine = json.load(open(zd / "splits.json"))[0]
@@ -803,9 +801,9 @@ def main() -> int:
                 cal = ch.calibration
                 ratio = ch.dev_z / cal if cal else float("nan")
                 print(
-                    f"   {'ok  ' if ch.ok else 'FAIL'} {ch.name}: zchemprop {ch.dev_z:.3g}; "
+                    f"   {'ok  ' if ch.ok else 'FAIL'} {ch.name}: zprop {ch.dev_z:.3g}; "
                     f"chemprop f64 products {ch.dev_c or 0:.3g}, "
-                    f"zchemprop 1-ulp {ch.dev_u or 0:.3g} "
+                    f"zprop 1-ulp {ch.dev_u or 0:.3g} "
                     f"(ratio {ratio:.2g}), tol {ch.tol:.3g}"
                 )
     if "scaffold" in wanted:

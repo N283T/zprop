@@ -1,4 +1,4 @@
-"""Learning quality of `zchemprop train` against `chemprop train`, beyond
+"""Learning quality of `zprop train` against `chemprop train`, beyond
 step-by-step parity: the same task trained by both from several seeds, test
 RMSE and validation curves compared as distributions.
 
@@ -6,16 +6,16 @@ The task is RDKit's Crippen logP (MolLogP) of ChEMBL molecules (a target
 every model can learn, computed here, so the data are reproducible). Each
 configuration is trained with pytorch seeds 0..S-1 (and the same data seed)
 by both tools. Without dropout the two runs of a seed are the same
-computation up to float32 rounding; with dropout they are not (zchemprop's
+computation up to float32 rounding; with dropout they are not (zprop's
 dropout masks come from its own generator), so only the distributions can be
 compared. The check passes when, for every configuration, the mean test
-RMSE and the mean test MAE of zchemprop are within 3 standard errors of
+RMSE and the mean test MAE of zprop are within 3 standard errors of
 chemprop's (pooled over both, at least 1% of the mean). The RMSE is
 dominated by the odd test molecule far outside the training range (an error
 of 13 to 15 log units in every run of the default sample), the MAE is not.
 
 After the warm-up this training is chaotic: chemprop against itself with
-float64 matrix products, zchemprop from a start one ulp away, and zchemprop
+float64 matrix products, zprop from a start one ulp away, and zprop
 against chemprop all depart by 1e-4 around step 45 and by 4e-2 by step 70
 (seed 0, default settings), so runs of the same seed end as independent
 draws.
@@ -44,7 +44,7 @@ from rdkit.Chem import rdMolDescriptors
 
 ROOT = Path(__file__).resolve().parent.parent
 CHEMBL = ROOT.parent / "zchem/work/chembl_20k.smi"
-ZCHEMPROP = ROOT / "zig-out/bin/zchemprop"
+ZPROP = ROOT / "zig-out/bin/zprop"
 CHEMPROP = ROOT / ".venv/bin/chemprop"
 
 
@@ -90,7 +90,7 @@ def run(
         cmd = [str(CHEMPROP), "train", "-i", str(data), "-o", str(out), "--accelerator", "cpu"]
         cmd += ["--pytorch-seed", str(seed), "--remove-checkpoints", *args]
     else:
-        cmd = [str(ZCHEMPROP), "train", "-i", str(data), "-o", str(out), "-q"]
+        cmd = [str(ZPROP), "train", "-i", str(data), "-o", str(out), "-q"]
         cmd += ["--pytorch-seed", str(seed), *args]
     r = subprocess.run(cmd, capture_output=True, text=True)
     dt = time.perf_counter() - t0
@@ -132,7 +132,7 @@ def main() -> int:
         f"seeds 0..{args.seeds - 1}"
     )
     for name, cargs in configs.items():
-        res: dict[str, list] = {"chemprop": [], "zchemprop": []}
+        res: dict[str, list] = {"chemprop": [], "zprop": []}
         for seed in range(args.seeds):
             for tool in res:
                 out = args.work / f"{name.replace(' ', '_')}_{tool}_{seed}"
@@ -149,11 +149,11 @@ def main() -> int:
                 )
             n = len(rm["chemprop"])
             pooled = np.concatenate(
-                [rm["chemprop"] - rm["chemprop"].mean(), rm["zchemprop"] - rm["zchemprop"].mean()]
+                [rm["chemprop"] - rm["chemprop"].mean(), rm["zprop"] - rm["zprop"].mean()]
             )
             sd = math.sqrt((pooled**2).sum() / max(1, 2 * n - 2))
             se = sd * math.sqrt(2 / n)
-            diff = rm["zchemprop"].mean() - rm["chemprop"].mean()
+            diff = rm["zprop"].mean() - rm["chemprop"].mean()
             bound = max(3 * se, 0.01 * rm["chemprop"].mean())
             passed = abs(diff) <= bound
             ok &= passed
@@ -162,13 +162,13 @@ def main() -> int:
                 f"{'ok' if passed else 'FAIL'}"
             )
         cc = np.mean([r[1] for r in res["chemprop"]], axis=0)
-        zc = np.mean([r[1] for r in res["zchemprop"]], axis=0)
+        zc = np.mean([r[1] for r in res["zprop"]], axis=0)
         k = min(len(cc), len(zc))
         marks = sorted({0, 1, 2, 4, 9, k // 2, k - 1} & set(range(k)))
         print(
             "   mean val_loss by epoch: "
             + "  ".join(f"{e}: {cc[e]:.4f}/{zc[e]:.4f}" for e in marks)
-            + "  (chemprop/zchemprop)"
+            + "  (chemprop/zprop)"
         )
     print("all checks passed" if ok else "some checks FAILED")
     return 0 if ok else 1

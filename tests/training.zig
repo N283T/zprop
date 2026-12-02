@@ -13,7 +13,7 @@
 //!   differently (float64), plus a small floor.
 
 const std = @import("std");
-const zp = @import("zchemprop");
+const zp = @import("zprop");
 const data = @import("fixtures/training_data.zig");
 const rng = zp.rng;
 const split = zp.split;
@@ -145,7 +145,7 @@ fn runFixture(comptime fx: anytype, settings_in: train.Settings) !void {
     for (names) |*n| n.* = "y";
     settings.output_columns = names;
 
-    // The split chemprop made is the one zchemprop makes.
+    // The split chemprop made is the one zprop makes.
     var sets = try split.random(gpa, csv.graphs.len, .{ 0.8, 0.1, 0.1 }, 0);
     defer sets.deinit(gpa);
     try testing.expectEqualSlices(u32, fx.train, sets.train);

@@ -1,9 +1,9 @@
-"""Predictions and fingerprints of zchemprop against chemprop (Python, the oracle).
+"""Predictions and fingerprints of zprop against chemprop (Python, the oracle).
 
 Subcommands:
 
 ``bundled``
-    Every model file under chemprop's ``tests/data``: the ones zchemprop
+    Every model file under chemprop's ``tests/data``: the ones zprop
     supports are run by both on the same molecules and compared (all outputs
     of the head, ``--raw-outputs``, and the fingerprints at FFN block 0, 1
     and -1); the others must be refused with an "unsupported model" error.
@@ -139,7 +139,7 @@ def read_numbers(path: Path, skip: int) -> np.ndarray:
     return np.array([[float(x) for x in r[skip:]] for r in rows], dtype=np.float64)
 
 
-def zchemprop(binary: str, *args: str) -> subprocess.CompletedProcess[str]:
+def zprop(binary: str, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run([binary, *args], capture_output=True, text=True)
 
 
@@ -152,7 +152,7 @@ class Diff:
 
     def add(self, ref: np.ndarray, got: np.ndarray, rtol: float = 1e-4, atol: float = 1e-5) -> None:
         if ref.shape != got.shape:
-            raise SystemExit(f"shape mismatch: chemprop {ref.shape}, zchemprop {got.shape}")
+            raise SystemExit(f"shape mismatch: chemprop {ref.shape}, zprop {got.shape}")
         d = np.abs(ref - got)
         self.max_abs = max(self.max_abs, float(d.max(initial=0)))
         rel = d / np.maximum(np.abs(ref), 1e-6)
@@ -176,7 +176,7 @@ def compare_model(
     inp = work / "input.csv"
     write_input(inp, smiles)
     out = work / "preds.csv"
-    r = zchemprop(
+    r = zprop(
         binary,
         "predict",
         "-i",
@@ -188,13 +188,13 @@ def compare_model(
         "--raw-outputs",
     )
     if r.returncode != 0:
-        raise SystemExit(f"zchemprop failed on {model_path}: {r.stderr}")
+        raise SystemExit(f"zprop failed on {model_path}: {r.stderr}")
     pred = Diff()
     pred.add(ref_pred.astype(np.float64), read_numbers(out, 1))
     fps = {}
     for i in fp_indices:
         fo = work / "fps.csv"
-        r = zchemprop(
+        r = zprop(
             binary,
             "fingerprint",
             "-i",
@@ -207,7 +207,7 @@ def compare_model(
             str(i),
         )
         if r.returncode != 0:
-            raise SystemExit(f"zchemprop fingerprint failed on {model_path}: {r.stderr}")
+            raise SystemExit(f"zprop fingerprint failed on {model_path}: {r.stderr}")
         d = Diff()
         d.add(ref_fps[i].astype(np.float64), read_numbers(work / "fps_0.csv", 0))
         fps[i] = d
@@ -225,7 +225,7 @@ def cmd_bundled(args: argparse.Namespace) -> int:
     for f in files:
         name = str(f.relative_to(CHEMPROP_DATA))
         if name in IN_SCOPE:
-            pred, fps = compare_model(args.zchemprop, f, smiles, work, [0, 1, -1])
+            pred, fps = compare_model(args.zprop, f, smiles, work, [0, 1, -1])
             ok = pred.over == 0 and all(d.over == 0 for d in fps.values())
             bad += not ok
             print(f"{'ok ' if ok else 'BAD'} {name}")
@@ -235,8 +235,8 @@ def cmd_bundled(args: argparse.Namespace) -> int:
         else:
             inp = work / "input.csv"
             write_input(inp, smiles[:5])
-            r = zchemprop(
-                args.zchemprop,
+            r = zprop(
+                args.zprop,
                 "predict",
                 "-i",
                 str(inp),
@@ -491,7 +491,7 @@ def cmd_variants(args: argparse.Namespace) -> int:
         save_model(path, model)
         paths.append(path)
         fp_idx = [0, 1, -1]
-        pred, fps = compare_model(args.zchemprop, path, smiles, work, fp_idx)
+        pred, fps = compare_model(args.zprop, path, smiles, work, fp_idx)
         ok = pred.over == 0 and all(d.over == 0 for d in fps.values())
         bad += not ok
         print(f"{'ok ' if ok else 'BAD'} {v.name}")
@@ -511,8 +511,8 @@ def cmd_variants(args: argparse.Namespace) -> int:
     inp = work / "input.csv"
     write_input(inp, smiles)
     out = work / "ensemble.csv"
-    r = zchemprop(
-        args.zchemprop,
+    r = zprop(
+        args.zprop,
         "predict",
         "-i",
         str(inp),
@@ -614,7 +614,7 @@ def main() -> int:
         p.add_argument("smiles", type=Path)
         p.add_argument("--limit", type=int, default=1000)
         p.add_argument("--exclude", type=Path, nargs="*", default=[])
-        p.add_argument("--zchemprop", default="zig-out/bin/zchemprop")
+        p.add_argument("--zprop", default="zig-out/bin/zprop")
         if name == "variants":
             p.add_argument("--d-h", type=int, default=64)
             p.add_argument("--seed", type=int, default=0)

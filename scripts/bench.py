@@ -1,11 +1,11 @@
-"""Wall-clock time of predicting a SMILES file: zchemprop against chemprop on CPU.
+"""Wall-clock time of predicting a SMILES file: zprop against chemprop on CPU.
 
 chemprop is timed three ways: its ``predict`` command (everything: start-up,
 model loading, reading, featurization, Lightning's prediction loop, writing),
 and its Python API split into featurization (``make_mol`` and
 ``SimpleMoleculeMolGraphFeaturizer``, single process, as the CLI does with
 ``--num-workers 0``) and the network (``BatchMolGraph`` and the forward pass in
-batches of 64, at the given torch thread counts). zchemprop is timed as a
+batches of 64, at the given torch thread counts). zprop is timed as a
 command at the given thread counts, with its own split (``--timing``). Each
 measurement is the best of ``--repeat`` runs.
 
@@ -55,7 +55,7 @@ def main() -> int:
     ap.add_argument("--limit", type=int, default=20000)
     ap.add_argument("--model", type=Path, default=MODEL)
     ap.add_argument("--repeat", type=int, default=3)
-    ap.add_argument("--zchemprop", default="zig-out/bin/zchemprop")
+    ap.add_argument("--zprop", default="zig-out/bin/zprop")
     ap.add_argument("--threads", default=f"1,4,{os.cpu_count()}")
     ap.add_argument("--skip-cli", action="store_true", help="do not time `chemprop predict`")
     args = ap.parse_args()
@@ -70,14 +70,14 @@ def main() -> int:
     print(f"{n} molecules, model {args.model.name}, {os.cpu_count()} logical CPUs")
     print(f"torch {torch.__version__}, default torch threads {torch.get_num_threads()}")
 
-    # zchemprop
+    # zprop
     for t in threads:
         runs = []
         for _ in range(args.repeat):
             t0 = time.perf_counter()
             r = subprocess.run(
                 [
-                    args.zchemprop,
+                    args.zprop,
                     "predict",
                     "-i",
                     str(inp),
@@ -99,7 +99,7 @@ def main() -> int:
             runs.append((wall, float(m.group(1)), float(m.group(2))))
         wall, z_feat, z_net = min(runs)
         print(
-            f"zchemprop  threads {t:2d}: total {wall:7.2f} s   "
+            f"zprop  threads {t:2d}: total {wall:7.2f} s   "
             f"featurization {z_feat:6.2f} s   network {z_net:6.2f} s"
         )
 

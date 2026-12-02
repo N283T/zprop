@@ -122,7 +122,7 @@ pub const Env = struct {
     /// `--accelerator mps`: train, validate and predict on the GPU (the
     /// fast track; the CPU builds the batches and computes the metrics).
     gpu: ?*gpu.Context = null,
-    /// `ZCHEMPROP_MEMLOG` in the environment: memory after every epoch (the
+    /// `ZPROP_MEMLOG` in the environment: memory after every epoch (the
     /// checks of long runs).
     memlog: bool = false,
 };
@@ -481,7 +481,7 @@ pub const Replicate = struct {
                     profile.stop(env.prof, .gpu_copy, t_copy);
                     if (count == 0 and !warned_empty) {
                         warned_empty = true;
-                        env.log.print("zchemprop: a training batch has no target values; its gradient is taken as 0 (chemprop's loss would be NaN)\n", .{}) catch {};
+                        env.log.print("zprop: a training batch has no target values; its gradient is taken as 0 (chemprop's loss would be NaN)\n", .{}) catch {};
                     }
                     lr = learningRate(step, warmup, cooldown, s.init_lr, s.max_lr, s.final_lr);
                     const t_enc = profile.start(env.prof);
@@ -510,7 +510,7 @@ pub const Replicate = struct {
                 profile.stop(env.prof, .loss, t_loss);
                 if (ls.count == 0 and !warned_empty) {
                     warned_empty = true;
-                    env.log.print("zchemprop: a training batch has no target values; its gradient is taken as 0 (chemprop's loss would be NaN)\n", .{}) catch {};
+                    env.log.print("zprop: a training batch has no target values; its gradient is taken as 0 (chemprop's loss would be NaN)\n", .{}) catch {};
                 }
                 epoch_loss.add(ls);
                 try the_net.backward(params, grad, g, &cache, d_out, opt);
@@ -583,13 +583,13 @@ pub const Replicate = struct {
             if (!env.quiet) try self.logEpoch(j, row);
             if (memlog) {
                 const gpu_bytes: usize = if (env.gpu) |ctx| ctx.dev.allocatedBytes() else 0;
-                env.log.print("zchemprop: memory after epoch {d}: GPU allocated {d:.1} MB, process resident {d:.1} MB\n", .{ epoch, @as(f64, @floatFromInt(gpu_bytes)) / 1048576, @as(f64, @floatFromInt(@import("metal.zig").residentBytes())) / 1048576 }) catch {};
+                env.log.print("zprop: memory after epoch {d}: GPU allocated {d:.1} MB, process resident {d:.1} MB\n", .{ epoch, @as(f64, @floatFromInt(gpu_bytes)) / 1048576, @as(f64, @floatFromInt(@import("metal.zig").residentBytes())) / 1048576 }) catch {};
             }
             // Early stopping (a non-finite value stops at once).
             const raw: f32 = @floatCast(monitored);
             if (!std.math.isFinite(raw)) {
                 stopped_early = true;
-                if (!env.quiet) try env.log.print("zchemprop: stopping: the monitored value is {d}\n", .{raw});
+                if (!env.quiet) try env.log.print("zprop: stopping: the monitored value is {d}\n", .{raw});
                 break;
             }
             const md: f32 = @floatCast(s.min_delta);
@@ -601,7 +601,7 @@ pub const Replicate = struct {
                 wait += 1;
                 if (wait >= patience) {
                     stopped_early = true;
-                    if (!env.quiet) try env.log.print("zchemprop: early stopping after epoch {d}\n", .{epoch});
+                    if (!env.quiet) try env.log.print("zprop: early stopping after epoch {d}\n", .{epoch});
                     break;
                 }
             }
@@ -614,7 +614,7 @@ pub const Replicate = struct {
             gt = null;
         }
         // The best model, written and read back: test predictions come
-        // from the file as `zchemprop predict` computes them.
+        // from the file as `zprop predict` computes them.
         const file = try self.writeModel(best, best_bn_mean, best_bn_var, best_bn_batches);
         var result: ModelResult = .{
             .file = file,
@@ -797,7 +797,7 @@ pub const Replicate = struct {
         const s = self.settings;
         var diag: model_mod.Diagnostic = .{};
         var m = model_mod.load(gpa, result.file, .{}, &diag) catch |err| {
-            env.log.print("zchemprop: internal error: the written model does not load: {s} ({t})\n", .{ diag.message(), err }) catch {};
+            env.log.print("zprop: internal error: the written model does not load: {s} ({t})\n", .{ diag.message(), err }) catch {};
             return error.WrittenModelUnreadable;
         };
         defer m.deinit();
@@ -805,7 +805,7 @@ pub const Replicate = struct {
         const width = m.outputSize();
         const preds = try arena.alloc(f32, rows.len * width);
         if (env.gpu) |ctx| {
-            // As `zchemprop predict --accelerator mps` computes them.
+            // As `zprop predict --accelerator mps` computes them.
             var gm = try gpu_model.Model.init(ctx, gpa, &m);
             defer gm.deinit();
             var runner = gpu_model.Runner.init(ctx, gpa, m.d_v, m.d_e);
@@ -850,7 +850,7 @@ pub const Replicate = struct {
 
     fn logEpoch(self: *Replicate, j: usize, row: EpochRow) !void {
         const w = self.env.log;
-        try w.print("zchemprop: ", .{});
+        try w.print("zprop: ", .{});
         if (self.index > 0 or self.settings.ensemble_size > 1) try w.print("replicate {d} model {d} ", .{ self.index, j });
         try w.print("epoch {d}: train_loss {d:.6}", .{ row.epoch, row.train_loss });
         if (row.val_loss) |v| try w.print(" val_loss {d:.6}", .{v});

@@ -1,4 +1,4 @@
-"""How ``zchemprop`` writes its output files (``src/outfile.zig``), case by
+"""How ``zprop`` writes its output files (``src/outfile.zig``), case by
 case, against a plain write to a regular file:
 
 - ``-o /dev/stdout`` (into a pipe and into a regular file), ``/dev/null``,
@@ -16,7 +16,7 @@ case, against a plain write to a regular file:
 Usage::
 
     zig build -Doptimize=ReleaseFast
-    uv run scripts/check_outputs.py [--zchemprop BIN]
+    uv run scripts/check_outputs.py [--zprop BIN]
 """
 
 from __future__ import annotations
@@ -40,9 +40,9 @@ SMILES = ["CCO", "c1ccccc1O", "CC(=O)N[C@@H](C)C(=O)O", "C#N", "OB(O)c1ccc(F)cc1
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--zchemprop", default=str(ROOT / "zig-out/bin/zchemprop"))
+    ap.add_argument("--zprop", default=str(ROOT / "zig-out/bin/zprop"))
     args = ap.parse_args()
-    z = args.zchemprop
+    z = args.zprop
     bad = 0
 
     def check(name: str, ok: bool, detail: str = "") -> None:

@@ -5,7 +5,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const zchem = b.dependency("zchem", .{ .target = target, .optimize = optimize }).module("zchem");
 
-    const lib = b.addModule("zchemprop", .{
+    const lib = b.addModule("zprop", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
@@ -13,14 +13,14 @@ pub fn build(b: *std.Build) void {
     });
 
     const exe = b.addExecutable(.{
-        .name = "zchemprop",
+        .name = "zprop",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "zchem", .module = zchem },
-                .{ .name = "zchemprop", .module = lib },
+                .{ .name = "zprop", .module = lib },
             },
         }),
     });
@@ -29,7 +29,7 @@ pub fn build(b: *std.Build) void {
     const run = b.addRunArtifact(exe);
     run.step.dependOn(b.getInstallStep());
     run.addPassthruArgs();
-    b.step("run", "Run zchemprop").dependOn(&run.step);
+    b.step("run", "Run zprop").dependOn(&run.step);
 
     const bench = b.addExecutable(.{
         .name = "bench-gemm",
@@ -45,7 +45,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/bench_gpu.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "zchemprop", .module = lib }},
+            .imports = &.{.{ .name = "zprop", .module = lib }},
         }),
     });
     const run_bench_gpu = b.addRunArtifact(bench_gpu);
@@ -64,7 +64,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "zchem", .module = zchem },
-                .{ .name = "zchemprop", .module = lib },
+                .{ .name = "zprop", .module = lib },
             },
         }),
         .filters = test_filters,
@@ -78,7 +78,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "zchem", .module = zchem },
-                .{ .name = "zchemprop", .module = lib },
+                .{ .name = "zprop", .module = lib },
             },
         }),
         .filters = test_filters,
@@ -92,7 +92,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "zchem", .module = zchem },
-                .{ .name = "zchemprop", .module = lib },
+                .{ .name = "zprop", .module = lib },
             },
         }),
         .filters = test_filters,

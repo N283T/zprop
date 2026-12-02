@@ -1,4 +1,4 @@
-//! The `zchemprop` command line tool: `predict`, `fingerprint` and
+//! The `zprop` command line tool: `predict`, `fingerprint` and
 //! `featurize` (the molecule graphs as text, for the differential tests).
 //! Option names follow chemprop's CLI where the option means the same.
 
@@ -6,7 +6,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const zchem = @import("zchem");
-const zp = @import("zchemprop");
+const zp = @import("zprop");
 const featurize = zp.featurize;
 const model_mod = zp.model;
 const Model = model_mod.Model;
@@ -17,17 +17,17 @@ const cli_train = @import("cli_train.zig");
 
 pub fn main(init: std.process.Init) void {
     const code = run(init) catch |err| {
-        std.debug.print("zchemprop: {t}\n", .{err});
+        std.debug.print("zprop: {t}\n", .{err});
         std.process.exit(1);
     };
     std.process.exit(code);
 }
 
 const usage =
-    \\usage: zchemprop COMMAND [OPTIONS]
+    \\usage: zprop COMMAND [OPTIONS]
     \\
     \\Commands:
-    \\  train        train chemprop v2 models (see zchemprop train --help)
+    \\  train        train chemprop v2 models (see zprop train --help)
     \\  predict      predictions of chemprop v2 models for the SMILES of a CSV file
     \\  fingerprint  learned representations (chemprop's `fingerprint`)
     \\  featurize    chemprop's molecule graphs as text (for testing)
@@ -102,13 +102,13 @@ pub fn parseAccelerator(cli: *Cli, v: []const u8) !Accelerator {
     const l = std.ascii.lowerString(&lower, v);
     if (std.mem.eql(u8, l, "cpu") or std.mem.eql(u8, l, "auto")) return .cpu;
     if (std.mem.eql(u8, l, "mps") or std.mem.eql(u8, l, "gpu") or std.mem.eql(u8, l, "metal")) return .gpu;
-    return cli.fail("--accelerator {s} is not supported: zchemprop runs on the CPU (cpu, auto) or on an Apple GPU through Metal (mps, gpu, metal)", .{v});
+    return cli.fail("--accelerator {s} is not supported: zprop runs on the CPU (cpu, auto) or on an Apple GPU through Metal (mps, gpu, metal)", .{v});
 }
 
-/// `--devices`: zchemprop uses one device (Lightning's `auto`, `1`, `-1`).
+/// `--devices`: zprop uses one device (Lightning's `auto`, `1`, `-1`).
 pub fn checkDevices(cli: *Cli, v: []const u8) !void {
     for ([_][]const u8{ "auto", "1", "-1" }) |ok| if (std.mem.eql(u8, v, ok)) return;
-    return cli.fail("--devices {s} is not supported: zchemprop uses one device (auto, 1)", .{v});
+    return cli.fail("--devices {s} is not supported: zprop uses one device (auto, 1)", .{v});
 }
 
 /// Opens the GPU for `--accelerator mps`, or fails with the reason (no
@@ -118,11 +118,11 @@ pub fn openGpu(cli: *Cli, what: []const u8) !*zp.gpu.Context {
     const ctx = zp.gpu.Context.init(cli.init.gpa, &diag) catch |err| {
         return cli.fail("--accelerator mps: cannot use the GPU: {s} ({t})", .{ diag.message(), err });
     };
-    cli.stderr.print("zchemprop: GPU {s} (Metal): {s}\n", .{ ctx.dev.name(), what }) catch {};
+    cli.stderr.print("zprop: GPU {s} (Metal): {s}\n", .{ ctx.dev.name(), what }) catch {};
     return ctx;
 }
 
-/// chemprop options that change results and that zchemprop does not
+/// chemprop options that change results and that zprop does not
 /// implement.
 const unsupported_options = [_][]const u8{
     "--add-h",                "--reorder-atoms",         "--descriptors-path",       "--descriptors-columns",
@@ -143,7 +143,7 @@ pub const Cli = struct {
     stderr: *Io.Writer,
 
     pub fn fail(self: *Cli, comptime fmt: []const u8, args: anytype) error{Usage} {
-        self.stderr.print("zchemprop: " ++ fmt ++ "\n", args) catch {};
+        self.stderr.print("zprop: " ++ fmt ++ "\n", args) catch {};
         return error.Usage;
     }
 };
@@ -546,7 +546,7 @@ fn runModels(cli: *Cli, o: *Options) !u8 {
             const msg = e orelse continue;
             if (!o.skip_invalid)
                 return cli.fail("row {d}: cannot read SMILES '{s}': {s} (--skip-invalid leaves its outputs empty)", .{ i + 1, smiles[i], msg });
-            try cli.stderr.print("zchemprop: row {d}: skipped '{s}': {s}\n", .{ i + 1, smiles[i], msg });
+            try cli.stderr.print("zprop: row {d}: skipped '{s}': {s}\n", .{ i + 1, smiles[i], msg });
             n_skipped += 1;
         }
         const t1 = Io.Clock.Timestamp.now(io, .awake);
@@ -557,7 +557,7 @@ fn runModels(cli: *Cli, o: *Options) !u8 {
         t_net += secondsSince(io, t1);
         pool.reset();
     }
-    if (o.timing) try cli.stderr.print("zchemprop: {d} molecules ({d} skipped), {d} threads: featurization {d:.3} s, network {d:.3} s ({d} model{s})\n", .{ n, n_skipped, nw, t_feat, t_net, models.len, if (models.len == 1) "" else "s" });
+    if (o.timing) try cli.stderr.print("zprop: {d} molecules ({d} skipped), {d} threads: featurization {d:.3} s, network {d:.3} s ({d} model{s})\n", .{ n, n_skipped, nw, t_feat, t_net, models.len, if (models.len == 1) "" else "s" });
 
     const t2 = Io.Clock.Timestamp.now(io, .awake);
     switch (o.command) {
@@ -565,11 +565,11 @@ fn runModels(cli: *Cli, o: *Options) !u8 {
         .fingerprint => try writeFingerprints(cli, o, values, widths),
         .featurize, .train => unreachable,
     }
-    if (o.timing) try cli.stderr.print("zchemprop: writing {d:.3} s\n", .{secondsSince(io, t2)});
+    if (o.timing) try cli.stderr.print("zprop: writing {d:.3} s\n", .{secondsSince(io, t2)});
     if (prof) |p| {
         p.add(.write_output, t2.raw.nanoseconds);
         try p.report(cli.stderr);
-        if (gctx) |c| try cli.stderr.print("zchemprop: GPU: {d} command buffers, {d} dispatches\n", .{ c.committed, c.dispatches });
+        if (gctx) |c| try cli.stderr.print("zprop: GPU: {d} command buffers, {d} dispatches\n", .{ c.committed, c.dispatches });
     }
     if (gctx) |c| {
         try c.reportKernelTimes(cli.stderr);
@@ -623,7 +623,7 @@ fn runModelsGpu(cli: *Cli, o: *const Options, pool: *zchem.parallel.Pool, runner
             const msg = e orelse continue;
             if (!o.skip_invalid)
                 return cli.fail("row {d}: cannot read SMILES '{s}': {s} (--skip-invalid leaves its outputs empty)", .{ i + 1, smiles[i], msg });
-            try cli.stderr.print("zchemprop: row {d}: skipped '{s}': {s}\n", .{ i + 1, smiles[i], msg });
+            try cli.stderr.print("zprop: row {d}: skipped '{s}': {s}\n", .{ i + 1, smiles[i], msg });
             n_skipped.* += 1;
         }
         pool.reset();

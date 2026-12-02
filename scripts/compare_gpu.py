@@ -1,4 +1,4 @@
-"""zchemprop on the GPU (``--accelerator mps``) against zchemprop on the CPU.
+"""zprop on the GPU (``--accelerator mps``) against zprop on the CPU.
 
 The GPU is the fast track: it is not expected to give the CPU's bytes, only
 predictions that do not move meaningfully. Subcommands:
@@ -23,7 +23,7 @@ predictions that do not move meaningfully. Subcommands:
 ``chemprop``
     ``best.pt`` files written by GPU runs (regression with batch norm and
     dropout, classification, multiclass) loaded by Python chemprop with
-    ``strict=True``; chemprop's predictions against ``zchemprop predict`` on
+    ``strict=True``; chemprop's predictions against ``zprop predict`` on
     the CPU and on the GPU.
 
 ``learning``
@@ -68,13 +68,13 @@ rdBase.DisableLog("rdApp.*")
 
 ROOT = Path(__file__).resolve().parent.parent
 CHEMBL = ROOT.parent / "zchem/work/chembl_20k.smi"
-ZCHEMPROP = Path(os.environ.get("ZCHEMPROP_BIN", ROOT / "zig-out/bin/zchemprop"))
+ZPROP = Path(os.environ.get("ZPROP_BIN", ROOT / "zig-out/bin/zprop"))
 
 
 def run(*args: str) -> subprocess.CompletedProcess[str]:
-    r = subprocess.run([str(ZCHEMPROP), *args], capture_output=True, text=True)
+    r = subprocess.run([str(ZPROP), *args], capture_output=True, text=True)
     if r.returncode != 0:
-        raise SystemExit(f"zchemprop {' '.join(args)} failed:\n{r.stderr[-3000:]}")
+        raise SystemExit(f"zprop {' '.join(args)} failed:\n{r.stderr[-3000:]}")
     return r
 
 
@@ -454,7 +454,7 @@ def cmd_chemprop(args: argparse.Namespace) -> int:
             over = int((d > 1e-5 + 1e-4 * np.abs(ref)).sum())
             bad += over > 0
             print(
-                f"{'ok ' if over == 0 else 'BAD'} {task}: chemprop (strict load) vs zchemprop "
+                f"{'ok ' if over == 0 else 'BAD'} {task}: chemprop (strict load) vs zprop "
                 f"--accelerator {dev}: max_abs {d.max():.2e} max_rel {rel:.2e} over_tol {over}"
             )
     print("all checks passed" if bad == 0 else f"{bad} failures")

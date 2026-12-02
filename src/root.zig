@@ -1,4 +1,4 @@
-//! zchemprop: chemprop v2 inference in Zig.
+//! zprop: chemprop v2 inference in Zig.
 //!
 //! - `featurize`: chemprop's atom and bond featurizers and molecule graphs,
 //!   on molecules read by zchem

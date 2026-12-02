@@ -1,8 +1,8 @@
-# `chemprop train`: what zchemprop reproduces
+# `chemprop train`: what zprop reproduces
 
 A survey of chemprop's training behaviour for single-molecule models, written
-before `zchemprop train` and kept as the reference with file and line numbers.
-Where zchemprop deliberately differs, README.md ("Training: deliberate
+before `zprop train` and kept as the reference with file and line numbers.
+Where zprop deliberately differs, README.md ("Training: deliberate
 differences") says so. The survey's working scripts became
 `scripts/train_harness.py` (the instrumented chemprop run) and
 `scripts/rng_reference.py` (the random number generators and splits); its
@@ -323,13 +323,13 @@ Tested: regression, regression+BN, 12-task classification, multiclass. `load_fro
 ## 13. Reproducing an oracle run
     uv run scripts/train_harness.py TRACE.json [--f64-linear] -- -i DATA.csv -o OUT --accelerator cpu --pytorch-seed 42 --epochs 5
 (records per-step LR and loss, sampler orders, per-epoch metrics and the initial state dict;
-`scripts/compare_training.py` runs it and compares with `zchemprop train --trace`.)
+`scripts/compare_training.py` runs it and compares with `zprop train --trace`.)
 
-## 14. Found while implementing zchemprop's training
+## 14. Found while implementing zprop's training
 - [V] chemprop is bit-reproducible run to run on CPU with `--pytorch-seed` (two runs: identical per-step losses).
 - [V] chemprop's float32 products (Accelerate) give the same errors as a k-sequential float32 accumulation; for small products (a few molecules) the result equals the float64 product rounded to float32.
-- [V] A float32 training run is chaotic after the warm-up: chemprop with float64 matrix products, zchemprop from a start one ulp away, and zchemprop against chemprop all depart by 1e-4 around step 45 and by about 4e-2 by step 70 (5,000 ChEMBL molecules, default settings, seed 0). Some option combinations bifurcate early (`--message-bias --undirected`: a 3.6e-4 jump at step 7 for both programs). A one-ulp move of chemprop's initial weights alone rounds away for the first ~40 steps (losses bit-identical) and is no yardstick.
+- [V] A float32 training run is chaotic after the warm-up: chemprop with float64 matrix products, zprop from a start one ulp away, and zprop against chemprop all depart by 1e-4 around step 45 and by about 4e-2 by step 70 (5,000 ChEMBL molecules, default settings, seed 0). Some option combinations bifurcate early (`--message-bias --undirected`: a 3.6e-4 jump at step 7 for both programs). A one-ulp move of chemprop's initial weights alone rounds away for the first ~40 steps (losses bit-identical) and is no yardstick.
 - [V] Multiclass MCC: `s` (the sample count) is the sum of predicted probabilities, so a task whose predictions all fall in one class gives 0, NaN or noise depending on how the probabilities round (seen: chemprop 0, an f64 recomputation NaN).
 - [V] `--splits-column` runs also write splits.json (`len(data_path) < 3`).
-- [V] The scaffold-balanced partitions of astartes with real Murcko keys (RDKit 2025.9.1, child uv environment) on regression.csv, classification.csv and 2,000 ChEMBL molecules, sizes (0.8,0.1,0.1), (0.7,0.1,0.2), (0.9,0.1,0), seeds 0, 1, 7: identical to zchemprop's (zchem's Murcko scaffolds).
+- [V] The scaffold-balanced partitions of astartes with real Murcko keys (RDKit 2025.9.1, child uv environment) on regression.csv, classification.csv and 2,000 ChEMBL molecules, sizes (0.8,0.1,0.1), (0.7,0.1,0.2), (0.9,0.1,0), seeds 0, 1, 7: identical to zprop's (zchem's Murcko scaffolds).
 - [V] Test RMSE on ChEMBL logP is dominated by one test molecule far outside the training range (error 13 to 15 log units in every run); MAE is the robust comparison.

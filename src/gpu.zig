@@ -173,7 +173,7 @@ pub const Context = struct {
                 return error.PipelineFailed;
             }
         }
-        if (metal.enabled and std.c.getenv("ZCHEMPROP_GPU_KERNEL_TIMES") != null) {
+        if (metal.enabled and std.c.getenv("ZPROP_GPU_KERNEL_TIMES") != null) {
             self.kernel_times = gpa.alloc(f64, n_kernels) catch null;
             self.kernel_counts = gpa.alloc(u64, n_kernels) catch null;
             if (self.kernel_times == null or self.kernel_counts == null) {
@@ -402,7 +402,7 @@ pub const Context = struct {
         self.dispatched(k);
     }
 
-    /// Counts a dispatch. With `kernel_times` (`ZCHEMPROP_GPU_KERNEL_TIMES`
+    /// Counts a dispatch. With `kernel_times` (`ZPROP_GPU_KERNEL_TIMES`
     /// in the environment, for profiling only) every dispatch is committed
     /// in a command buffer of its own (not waited for: the GPU stays busy),
     /// and its GPU time goes to its kernel when the command buffer is
@@ -425,7 +425,7 @@ pub const Context = struct {
         const kt = self.kernel_times orelse return;
         var total: f64 = 0;
         for (kt) |x| total += x;
-        try w.print("zchemprop: GPU time per kernel (each dispatch alone; {d:.3} s in all)\n", .{total});
+        try w.print("zprop: GPU time per kernel (each dispatch alone; {d:.3} s in all)\n", .{total});
         for (std.enums.values(Kernel), kt, self.kernel_counts.?) |k, t, c| {
             if (c == 0) continue;
             try w.print("  {s:<18} {d:>9.3} s {d:>5.1}%  {d:>8} calls {d:>9.1} us/call\n", .{ @tagName(k), t, 100 * t / total, c, t * 1e6 / @as(f64, @floatFromInt(c)) });

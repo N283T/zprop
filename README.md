@@ -1,9 +1,9 @@
-# zchemprop
+# zprop
 
 [chemprop](https://github.com/chemprop/chemprop) v2 in pure Zig: training
 and inference of single-molecule models with no Python, PyTorch or RDKit at
-run time. zchemprop reads chemprop's own `.pt` and `.ckpt` model files and
-gives the predictions and learned fingerprints chemprop gives; `zchemprop
+run time. zprop reads chemprop's own `.pt` and `.ckpt` model files and
+gives the predictions and learned fingerprints chemprop gives; `zprop
 train` trains models as `chemprop train` does (the same splits, initial
 weights, batch order and learning-rate schedule; losses, weights and test
 predictions that differ only by float32 rounding, which a long run amplifies
@@ -18,7 +18,7 @@ Zig 0.17.1 and a zchem checkout next to this one (`../zchem`, on a `main`
 that has `zchem.rdkit_props`, added by N283T/zchem#166):
 
 ```bash
-zig build -Doptimize=ReleaseFast        # zig-out/bin/zchemprop
+zig build -Doptimize=ReleaseFast        # zig-out/bin/zprop
 zig build test --summary all            # self-contained unit and fixture tests
 ```
 
@@ -27,51 +27,51 @@ zig build test --summary all            # self-contained unit and fixture tests
 ```bash
 # Training (chemprop's options): OUT/model_0/best.pt, test_predictions.csv,
 # metrics.csv, and OUT/splits.json, OUT/config.toml.
-zchemprop train -i data.csv -o OUT --pytorch-seed 0
-zchemprop train -i tox21.csv -o OUT --task-type classification --metrics roc prc \
+zprop train -i data.csv -o OUT --pytorch-seed 0
+zprop train -i tox21.csv -o OUT --task-type classification --metrics roc prc \
     --epochs 30 --ensemble-size 5 --split scaffold_balanced --batch-norm
 
 # Predictions: the input CSV with the prediction columns appended.
-zchemprop predict -i molecules.csv -o preds.csv --model-paths model.pt
+zprop predict -i molecules.csv -o preds.csv --model-paths model.pt
 
 # An ensemble: the mean of the models' outputs, and every model's own
 # outputs in preds_individual.csv.
-zchemprop predict -i molecules.csv -o preds.csv --model-paths m0.pt m1.pt m2.pt
+zprop predict -i molecules.csv -o preds.csv --model-paths m0.pt m1.pt m2.pt
 
 # Every output of the head (variance, evidential parameters, interval,
 # Dirichlet uncertainty, class probabilities) as numbers.
-zchemprop predict -i molecules.csv -o preds.csv --model-paths model.pt --raw-outputs
+zprop predict -i molecules.csv -o preds.csv --model-paths model.pt --raw-outputs
 
 # Learned representations (chemprop fingerprint): fps_0.csv, one per model.
-zchemprop fingerprint -i molecules.csv -o fps.csv --model-paths model.pt --ffn-block-index 0
+zprop fingerprint -i molecules.csv -o fps.csv --model-paths model.pt --ffn-block-index 0
 
 # Any of these on the Apple GPU (see "GPU"): float32 results that differ
 # from the CPU's in rounding only.
-zchemprop train -i data.csv -o OUT --pytorch-seed 0 --accelerator mps
+zprop train -i data.csv -o OUT --pytorch-seed 0 --accelerator mps
 ```
 
 Options follow chemprop's CLI: `-s/--smiles-columns`, `--no-header-row`,
 `--multi-hot-atom-featurizer-mode` (by default the featurizer whose width
 matches the model), `--keep-h`, `--ignore-stereo`, `-b/--batch-size`, `-o`
-(default `INPUT_preds.csv`, `INPUT_fps.csv`). zchemprop adds `-t/--threads`
+(default `INPUT_preds.csv`, `INPUT_fps.csv`). zprop adds `-t/--threads`
 (default: all CPUs), `--raw-outputs`, `--skip-invalid` (leave the outputs of
 an unreadable SMILES empty instead of failing, as chemprop does), `--timing`
 and `--profile` (time per phase). chemprop options that would change the
-result and that zchemprop does not implement (`--add-h`, `--reorder-atoms`,
+result and that zprop does not implement (`--add-h`, `--reorder-atoms`,
 extra descriptors and features, reactions, uncertainty and calibration
 methods, ...) are refused. `--accelerator` selects the device: `cpu` and
 `auto` (the default) the CPU, `mps`, `gpu` and `metal` the Apple GPU (see
 "GPU"); any other value is refused. `--devices` takes `auto`, `1` or `-1`
-(zchemprop uses one device; other values are refused), `--num-workers` is
+(zprop uses one device; other values are refused), `--num-workers` is
 accepted and changes nothing.
-`zchemprop featurize -i FILE.smi` writes chemprop's molecule graphs as text
+`zprop featurize -i FILE.smi` writes chemprop's molecule graphs as text
 (for the differential tests).
 
 The output columns are chemprop's: the model's `output_columns`, or `pred_0`,
 `pred_1`, ...; for MVE, evidential and quantile models the mean only (as
 chemprop's `--uncertainty-method none`); for multiclass models the predicted
 class and the probabilities as one `"%.6e"`-joined field. For binary
-Dirichlet models zchemprop writes the probability (chemprop's CLI fails on
+Dirichlet models zprop writes the probability (chemprop's CLI fails on
 that output); `--raw-outputs` adds the uncertainty.
 
 ## What is supported
@@ -97,7 +97,7 @@ Prediction (training: see "Training" below) of single-molecule chemprop v2
 Refused with an error that names the feature: chemprop v1 checkpoints,
 multicomponent models, reaction (CGR) models, mol-atom-bond models, extra
 atom/bond features and descriptors, molecule descriptors, any class, head,
-activation or state-dict entry zchemprop does not know. A model it cannot
+activation or state-dict entry zprop does not know. A model it cannot
 evaluate exactly never gives a prediction.
 
 Model files are untrusted input. The loader reads the zip archive (stored
@@ -108,7 +108,7 @@ must lie inside their storage and match the shapes the hyperparameters imply.
 
 ## Training
 
-`zchemprop train` covers chemprop's single-molecule regression,
+`zprop train` covers chemprop's single-molecule regression,
 classification and multiclass models with their default losses (mse, bce,
 ce), with chemprop's option names: `-i/--data-path` (one CSV), `-o`,
 `-s/--smiles-columns`, `--target-columns`, `--ignore-columns`,
@@ -129,7 +129,7 @@ chemprop option is refused with a message that names it (`-n/--num-workers`,
 `--no-cache` and `--remove-checkpoints` are accepted: they change nothing
 here; `--accelerator` and `--devices` are those of `predict`, so `train
 --accelerator mps` trains on the GPU). chemprop's `-t` is `--task-type`;
-zchemprop's `-t` is the thread count. For testing, `--trace` also writes
+zprop's `-t` is the thread count. For testing, `--trace` also writes
 each model's initial weights (`init.pt`) and the batch orders, learning
 rates and losses of every step (`trace.json`), and `--perturb-init SEED`
 moves every initial weight by one ulp. Without `-o` the output goes to
@@ -142,7 +142,7 @@ row per epoch: train loss, val_loss, val metrics, learning rate). There are
 no Lightning checkpoints or logs. Test metrics are printed (`test/<metric>`,
 chemprop's per-task mean).
 
-What zchemprop reproduces (details with chemprop's file and line numbers in
+What zprop reproduces (details with chemprop's file and line numbers in
 `docs/chemprop-training.md`):
 
 - the splits: astartes' random split (numpy's Mersenne Twister, the rotated
@@ -171,32 +171,32 @@ computed the same way by whichever thread runs it. The matrix products give
 the same bits with the SIMD kernel and the SME kernel (Apple M4), so a run is
 also the same with and without SME; x86 machines without FMA instructions
 round products differently (last bits). Without
-`--pytorch-seed` chemprop is not reproducible; zchemprop draws a seed, prints
+`--pytorch-seed` chemprop is not reproducible; zprop draws a seed, prints
 it and records it in `config.toml`.
 
 ### Deliberate differences
 
 - `--tracking-metric prc`: chemprop's PR-AUC metric has no
   `higher_is_better`, so chemprop keeps the epoch with the lowest PR AUC;
-  zchemprop keeps the highest.
+  zprop keeps the highest.
 - Batch norm: chemprop also drops the last incomplete batch of the
   validation and test sets (so `val_loss` misses up to a batch of molecules,
-  and a validation set smaller than a batch crashes it); zchemprop evaluates
+  and a validation set smaller than a batch crashes it); zprop evaluates
   every validation molecule. The training set still drops its last
   incomplete batch, as in chemprop.
 - Dropout: chemprop's masks come from torch's global generator, which the
-  data loader also draws from, so they cannot be reproduced. zchemprop uses a
+  data loader also draws from, so they cannot be reproduced. zprop uses a
   counter-based generator (a hash of seed, step, site and element; the same
   masks for any thread count), checked by the gradient tests (with fixed
   masks) and by statistics (keep rate, independence), and by
   `scripts/compare_learning.py`. Runs with dropout agree with chemprop's in
   distribution, not step by step.
 - A training batch without any present target: chemprop's loss is 0/0 and
-  its NaN gradient poisons every weight; zchemprop takes the gradient as 0
+  its NaN gradient poisons every weight; zprop takes the gradient as 0
   (the step still advances the schedule) and warns.
 - Multiclass MCC: chemprop takes the sample count as the sum of predicted
   probabilities, so a task whose predictions all fall in one class gives 0,
-  NaN or a quotient of rounding errors depending on rounding; zchemprop uses
+  NaN or a quotient of rounding errors depending on rounding; zprop uses
   the exact count (0 there).
 - Refused where chemprop trains on undefined values: a regression task with
   no value in the training set (chemprop scales it with NaN), a validation
@@ -211,7 +211,7 @@ it and records it in `config.toml`.
 - Not implemented (refused): several data files, `--epochs -1`, other losses,
   task types and activations, extra features and descriptors, transfer
   learning, `--class-balance`, `--save-data-splits` (chemprop rewrites the
-  input through pandas, whose number formatting zchemprop does not copy).
+  input through pandas, whose number formatting zprop does not copy).
 
 ## Agreement with chemprop
 
@@ -258,11 +258,11 @@ two-way split, no validation set; plus 27 scaffold partitions):
 - exact: splits.json, the initial weights (bit for bit), the batch order of
   every epoch, the learning rate of every step (to 2e-15), the best epoch,
   the scaffold-balanced partitions (against astartes on RDKit 2025.9.1 with
-  real Murcko keys), and zchemprop's own files for 1 and 10 threads (byte for
+  real Murcko keys), and zprop's own files for 1 and 10 threads (byte for
   byte);
-- within rounding: chemprop loads every `best.pt` zchemprop writes
-  (`strict=True`) and predicts zchemprop's test predictions to 1e-6
-  relative (3e-7 without batch norm); `zchemprop predict` gives chemprop's
+- within rounding: chemprop loads every `best.pt` zprop writes
+  (`strict=True`) and predicts zprop's test predictions to 1e-6
+  relative (3e-7 without batch norm); `zprop predict` gives chemprop's
   own test predictions from chemprop's `best.pt` to 2e-7;
 - the training itself: on most cases the per-step loss differs from
   chemprop's by 1e-7 to 5e-6 relative over the whole run, epoch losses and
@@ -272,7 +272,7 @@ two-way split, no validation set; plus 27 scaffold partitions):
   the default regression): a float32 run amplifies any rounding-level change
   (Adam normalizes small gradients; units cross the kink of ReLU). In three
   cases (multiclass, an architecture with `--message-bias --undirected`, the
-  ensemble) the runs bifurcate: zchemprop moves away from chemprop by
+  ensemble) the runs bifurcate: zprop moves away from chemprop by
   exactly as much as it moves from itself when started one ulp away (6e-4 in
   the step loss for the architecture case). Batch norm is the most
   sensitive: the step losses agree to 1e-7 for about 20 steps and then
@@ -284,7 +284,7 @@ In three further regression runs on other data (not part of the script;
 600 ChEMBL molecules, up to 8, 12 and 30 epochs), the first epoch agreed
 to within 1e-7 in `val_loss`, but later epochs were up to 6e-4, 3e-3 and
 1e-2 apart, and in the last one, with `--patience` and `--min-delta`,
-zchemprop stopped after 19 epochs and chemprop after 10. chemprop alone
+zprop stopped after 19 epochs and chemprop after 10. chemprop alone
 does the same: in the two larger of those, moving one initial weight by
 one ulp could change its `val_loss` by 7e-3 and 3e-2 and move the early
 stop from 10 epochs to 13. Further classification and multiclass runs on
@@ -297,8 +297,8 @@ warm-up this training is chaotic (the two programs, and each against itself
 with rounding-level changes, part by 1e-4 around step 45 and by 4e-2 by step
 70), so runs of the same seed end as independent draws and only
 distributions can be compared. Test MAE over seven seeds: chemprop 0.236 ±
-0.016, chemprop with float64 products 0.229 ± 0.012, zchemprop 0.230 ±
-0.009. Over three seeds (chemprop, zchemprop): with dropout 0.2, 0.262 and
+0.016, chemprop with float64 products 0.229 ± 0.012, zprop 0.230 ±
+0.009. Over three seeds (chemprop, zprop): with dropout 0.2, 0.262 and
 0.261; with batch norm, 0.135 and 0.129. Validation curves agree in shape and level (mean val_loss
 at epoch 29: 0.0236 and 0.0206 without dropout, 0.0236 and 0.0244 with).
 Test RMSE is dominated by one test molecule far outside the training range
@@ -317,8 +317,8 @@ compiled from source when the GPU is opened (Metal caches the result), so a buil
 neither Xcode's `metal` tool nor an Objective-C compiler.
 
 ```bash
-zchemprop train -i data.csv -o OUT --pytorch-seed 0 --accelerator mps
-zchemprop predict -i molecules.csv -o preds.csv --model-paths model.pt --accelerator mps
+zprop train -i data.csv -o OUT --pytorch-seed 0 --accelerator mps
+zprop predict -i molecules.csv -o preds.csv --model-paths model.pt --accelerator mps
 ```
 
 What runs where (also printed when the GPU is opened): on the GPU, message
@@ -356,7 +356,7 @@ differs from it by rounding only:
   over 5 seeds the held-out metrics of the two differ by less than the
   seed-to-seed spread (table below).
 - `best.pt` files written by GPU runs load in Python chemprop with
-  `strict=True` and predict what zchemprop predicts.
+  `strict=True` and predict what zprop predicts.
 
 **What is not guaranteed.** GPU results are not the CPU's bytes (use the CPU
 when you need those: they do not depend on the thread count or the
@@ -441,7 +441,7 @@ than the M4 used here; they have not been measured.
 
 ## Speed
 
-Apple M4 (10 cores: 4 performance, 6 efficiency). zchemprop's matrix
+Apple M4 (10 cores: 4 performance, 6 efficiency). zprop's matrix
 products use the M4's SME unit through its own kernel (bit-identical to the
 plain SIMD kernel and to a sequential sum); other CPUs use the SIMD kernel,
 which has not been timed against torch there.
@@ -454,9 +454,9 @@ which has not been timed against torch there.
 
 | | threads | featurization | network | total |
 |---|---|---|---|---|
-| zchemprop (ReleaseFast) | 1 | 0.68 s | 2.09 s | 2.8 s |
-| zchemprop | 4 | 0.20 s | 0.79 s | 1.0 s |
-| zchemprop | 10 | 0.14 s | 0.72 s | 0.9 s |
+| zprop (ReleaseFast) | 1 | 0.68 s | 2.09 s | 2.8 s |
+| zprop | 4 | 0.20 s | 0.79 s | 1.0 s |
+| zprop | 10 | 0.14 s | 0.72 s | 0.9 s |
 | chemprop, Python API | 1 / 4 / 10 (torch) | 4.50 s (1 process) | 6.04 / 3.09 / 3.27 s | |
 | `chemprop predict` | default (4) | | | 16.6 s |
 
@@ -470,7 +470,7 @@ with torch's default threads; `uv run scripts/bench_train.py --sizes
 2000,20000 --epochs 5 --threads 1,4,10`. The factor is the speed-up over
 single-threaded chemprop.
 
-| molecules | model | chemprop 1 thread | chemprop default | zchemprop -t 1 | -t 4 | -t 10 |
+| molecules | model | chemprop 1 thread | chemprop default | zprop -t 1 | -t 4 | -t 10 |
 |---|---|---|---|---|---|---|
 | 2,000 | d_h 300, FFN 300 (default) | 14.7 s | 12.1 s | 2.3 s (6.3x) | 1.2 s (12.7x) | 1.1 s (12.9x) |
 | 2,000 | d_h 100, FFN 100 | 10.8 s | 9.9 s | 0.7 s (14.5x) | 0.4 s (30.6x) | 0.4 s (27.1x) |
@@ -482,9 +482,9 @@ single-threaded chemprop.
 One run of the script, each cell timed once, except chemprop's last
 default-threads cell: it read 130.9 s in that run, and 105.3 s and
 105.0 s in two repeats; the table has the best. Against chemprop with its
-default threads, zchemprop with its default threads is from about 2.5
+default threads, zprop with its default threads is from about 2.5
 times (large model, 20,000) to over 20 times (small model, 2,000) faster.
-The short runs flatter zchemprop: from the two sizes of the small model,
+The short runs flatter zprop: from the two sizes of the small model,
 about 8 s of chemprop's time does not grow with the data. On 20,000
 molecules with the default model the ratio is 4.3.
 
@@ -536,7 +536,7 @@ random 2048-wide model of depth 6, `--skip-invalid`.
 | predict 20,000, d_h 2048, depth 6 | 44.79 s (44.75-44.82) | 25.48 s (25.21-25.75) | 1.76x |
 | predict 100,000, d_h 2048, depth 6 | 222.39 s (222.20-222.58) | 126.90 s (125.93-127.86) | 1.75x |
 
-Where the time goes (`--profile`; `ZCHEMPROP_GPU_KERNEL_TIMES=1` gives the
+Where the time goes (`--profile`; `ZPROP_GPU_KERNEL_TIMES=1` gives the
 GPU time per kernel). Default model, 20,000 molecules: on the CPU a step
 takes about 8.6 ms, of which the matrix products are 62% (the backward
 pass's 43%) and the element-wise and gather passes 28%; batching is 1.5%
@@ -583,8 +583,8 @@ uv run scripts/check_outputs.py                     # output files: devices, FIF
 
 `compare_training.py` derives its tolerances from chemprop itself: for
 every case it also trains chemprop with its matrix products computed in
-float64 (the difference is chemprop's own product rounding) and zchemprop
-from a start one ulp away; a quantity passes when zchemprop's deviation
+float64 (the difference is chemprop's own product rounding) and zprop
+from a start one ulp away; a quantity passes when zprop's deviation
 from chemprop is at most three times the larger of those two deviations,
 plus a floor of a few float32 ulps (see the script). `zig build test` needs
 no Python: it checks the random number generators, splits, initial weights,
@@ -611,7 +611,7 @@ killed by a signal can leave a temporary file behind.
 
 ## Credits
 
-zchemprop reimplements [chemprop](https://github.com/chemprop/chemprop)
+zprop reimplements [chemprop](https://github.com/chemprop/chemprop)
 (MIT license, © the Chemprop developers): its featurizers, models and model
 file format. If you use it, cite chemprop:
 

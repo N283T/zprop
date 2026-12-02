@@ -1,4 +1,4 @@
-# zchemprop
+# zprop
 
 chemprop v2 in Zig: inference (`predict`, `fingerprint`) and training
 (`train`: hand-written backward passes, Adam, chemprop's schedule, splits and
@@ -8,7 +8,7 @@ which needs `zchem.rdkit_props` (zchem's `main`, N283T/zchem#166 or later).
 ## Build & test
 
 ```bash
-zig build                                   # zig-out/bin/zchemprop
+zig build                                   # zig-out/bin/zprop
 zig build -Doptimize=ReleaseFast            # for comparisons and timings
 zig build test --summary all                # self-contained: no Python, no files outside the repo
 zig build test -Dtest-filter=TEXT
@@ -19,7 +19,7 @@ uv run ruff format scripts && uv run ruff check scripts && uv run ty check scrip
 
 `zig build test` includes `tests/gpu.zig` (the GPU's forward and backward
 passes against the CPU's, every tensor against an f64 reference; skipped
-without a Metal device; `ZCHEMPROP_GPU_REPORT=1` prints every comparison)
+without a Metal device; `ZPROP_GPU_REPORT=1` prints every comparison)
 and `tests/training.zig` (RNG, split and init vectors
 and two tiny chemprop training traces, `tests/fixtures/training_data.zig`,
 written by `scripts/make_training_fixtures.py`; do not edit by hand) and the
@@ -81,7 +81,7 @@ type (`7 + @min(x, 6)` is a `u3` and overflows): cast first.
   `model.zig`), `Trace` (`--trace`)
 - `src/writer.zig` — `best.pt`: a stored zip with a protocol-2 pickle that
   Python chemprop loads with `strict=True`
-- `src/cli_train.zig` — `zchemprop train`: options (chemprop's names;
+- `src/cli_train.zig` — `zprop train`: options (chemprop's names;
   everything else refused by name), CSV reading as pandas, Murcko keys for
   scaffold splits, output files
 - `src/model.zig` — `load` (checkpoint to `Model`, with every
@@ -107,14 +107,14 @@ type (`7 + @min(x, 6)` is a `u3` and overflows): cast first.
 - `scripts/train_harness.py` — `chemprop train` instrumented (per-step LR
   and loss, sampler orders, initial state; `--f64-linear` for the tolerance
   calibration)
-- `scripts/compare_training.py` — `zchemprop train` against chemprop, case
+- `scripts/compare_training.py` — `zprop train` against chemprop, case
   by case (see "Verification")
 - `scripts/compare_learning.py` — learning quality over several seeds
 - `scripts/bench_train.py` — training timings against chemprop
 - `scripts/make_training_fixtures.py`, `scripts/rng_reference.py` — the
   training fixtures and the pure-Python RNG and split references
 - `docs/chemprop-training.md` — chemprop's training behaviour with file and
-  line references (the survey zchemprop follows)
+  line references (the survey zprop follows)
 - `src/profile.zig` — `--profile`: main-thread wall clock per phase
   (`Phase`); a null `*Profile` costs a branch
 - `src/metal.zig` — Metal through the Objective-C runtime (`objc_msgSend`
@@ -129,7 +129,7 @@ type (`7 + @min(x, 6)` is a `u3` and overflows): cast first.
   (`begin`, `commit`, `waitSeq`, `drain`, `replaceBuffer`), products (`gemm`,
   `gemmSplit` without split-K, `gemmAct` with an activation epilogue),
   splitting of long command buffers (`split_flops`),
-  `ZCHEMPROP_GPU_KERNEL_TIMES=1` (each dispatch in its own command buffer,
+  `ZPROP_GPU_KERNEL_TIMES=1` (each dispatch in its own command buffer,
   GPU time per kernel). The doc comment states the synchronization rules
 - `src/shaders/` — `common.metal` (activations, the dropout hash,
   `fp contract(off)`), `gemm.metal` (64 x 64 tiles on simdgroup matrices,
@@ -272,7 +272,7 @@ orders, learning rates, best epochs, scaffold partitions (astartes on RDKit
 2025.9.1 in a child uv environment, real Murcko keys). Within tolerance:
 step losses, epoch losses and metrics, final weights, test predictions and
 metrics, against the larger of chemprop's own deviation with float64 matrix
-products and zchemprop's own deviation from a one-ulp start (times 3, plus
+products and zprop's own deviation from a one-ulp start (times 3, plus
 small floors); see the script's docstring. `--message-bias --undirected`
 and some other combinations make both programs' runs bifurcate at
 rounding-level changes; the calibration runs show it.
@@ -294,7 +294,7 @@ uv run scripts/compare_gpu.py determinism
 uv run scripts/compare_gpu.py chemprop
 uv run scripts/compare_gpu.py learning --seeds 5 --epochs 20   # ~10 min
 uv run scripts/bench_gpu.py --repeat 3                          # ~25 min, machine idle
-ZCHEMPROP_GPU_REPORT=1 zig build test "-Dtest-filter=GPU gradients"
+ZPROP_GPU_REPORT=1 zig build test "-Dtest-filter=GPU gradients"
 ```
 
 `BASELINE` is a ReleaseFast build of the commit before the change.
@@ -306,7 +306,7 @@ difference should stay within about one seed-to-seed standard deviation.
 Metal's validation: run GPU commands with `MTL_DEBUG_LAYER=1
 MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1` (without
 the last one shader validation reports nothing) and check that stderr has
-no report. `ZCHEMPROP_MEMLOG=1` prints GPU and process memory after each
+no report. `ZPROP_MEMLOG=1` prints GPU and process memory after each
 epoch (they must stay flat).
 
 `uv run scripts/make_training_fixtures.py` regenerates

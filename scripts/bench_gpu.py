@@ -1,4 +1,4 @@
-"""Wall-clock time of whole ``zchemprop`` commands on the CPU (the default,
+"""Wall-clock time of whole ``zprop`` commands on the CPU (the default,
 all threads) and on the GPU (``--accelerator mps``), the same command
 otherwise.
 
@@ -35,7 +35,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import compare_models as cm  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
-ZCHEMPROP = Path(os.environ.get("ZCHEMPROP_BIN", ROOT / "zig-out/bin/zchemprop"))
+ZPROP = Path(os.environ.get("ZPROP_BIN", ROOT / "zig-out/bin/zprop"))
 CHEMBL = ROOT.parent / "zchem/work/chembl.smi"
 WORK = ROOT / "work/bench_gpu"
 MODELS = {
@@ -103,7 +103,7 @@ def train_data(n: int) -> Path:
 
 def train_case(name: str, data: Path, extra: list[str], repeat: int) -> None:
     out = WORK / "out"
-    base = [str(ZCHEMPROP), "train", "-i", str(data), "-o", str(out), "-q", "--pytorch-seed", "0"]
+    base = [str(ZPROP), "train", "-i", str(data), "-o", str(out), "-q", "--pytorch-seed", "0"]
     cpu = timed([*base, *extra], repeat, out)
     gpu = timed([*base, *extra, "--accelerator", "mps"], repeat, out)
     row(name, cpu, gpu)
@@ -118,7 +118,7 @@ def main() -> int:
     args = ap.parse_args()
     WORK.mkdir(parents=True, exist_ok=True)
     parts = args.parts.split(",")
-    print(f"{ZCHEMPROP}; {os.cpu_count()} logical CPUs; median of {args.repeat} (range)")
+    print(f"{ZPROP}; {os.cpu_count()} logical CPUs; median of {args.repeat} (range)")
     print("| case | CPU (all threads) | GPU | CPU / GPU |\n|---|---|---|---|")
     if "train" in parts:
         for n in (2000, 20000):
@@ -153,7 +153,7 @@ def main() -> int:
             ):
                 if n == 100000 and model == big_model and "predict-big" not in parts:
                     continue
-                base = [str(ZCHEMPROP), "predict", "-i", str(inp), "-o", str(WORK / "p.csv")]
+                base = [str(ZPROP), "predict", "-i", str(inp), "-o", str(WORK / "p.csv")]
                 base += ["--model-paths", str(model), "--skip-invalid"]
                 cpu = timed(base, args.repeat)
                 gpu = timed([*base, "--accelerator", "mps"], args.repeat)

@@ -56,7 +56,7 @@ pub const Profile = struct {
     pub fn report(self: *const Profile, w: *Io.Writer) !void {
         var total: u64 = 0;
         for (self.ns) |x| total += x;
-        try w.print("zchemprop: profile (main thread wall clock; {d:.3} s in the phases below)\n", .{@as(f64, @floatFromInt(total)) / 1e9});
+        try w.print("zprop: profile (main thread wall clock; {d:.3} s in the phases below)\n", .{@as(f64, @floatFromInt(total)) / 1e9});
         for (std.enums.values(Phase), self.ns, self.calls) |ph, ns, calls| {
             if (calls == 0) continue;
             const s = @as(f64, @floatFromInt(ns)) / 1e9;

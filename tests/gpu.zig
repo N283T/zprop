@@ -24,10 +24,10 @@
 //! sqrt(n) * 2^-24 relative to the terms' scale, ~1e-5 for n = 1e4 when
 //! the terms cancel.
 //!
-//! `ZCHEMPROP_GPU_REPORT=1` prints every tensor's errors.
+//! `ZPROP_GPU_REPORT=1` prints every tensor's errors.
 
 const std = @import("std");
-const zp = @import("zchemprop");
+const zp = @import("zprop");
 const net = zp.net;
 const gpu = zp.gpu;
 const gpu_train = zp.gpu_train;
@@ -426,7 +426,7 @@ test "GPU gradients, outputs and losses against the CPU's (f64 reference)" {
         return err;
     };
     defer ctx.deinit();
-    const report = zp.metal.enabled and std.c.getenv("ZCHEMPROP_GPU_REPORT") != null;
+    const report = zp.metal.enabled and std.c.getenv("ZPROP_GPU_REPORT") != null;
     var buf: [40]Case = undefined;
     var stats: Stats = .{};
     defer stats.gpu_errs.deinit(gpa);
@@ -540,7 +540,7 @@ test "GPU gradient clipping and Adam against the CPU, gradients from 1e-20 to 1e
             // f32 sums of 115,000 squares in another order: about
             // sqrt(n) * 2^-24 ~ 2e-5 relative at worst; observed far less.
             const rel = @abs(norm_gpu - norm_cpu) / norm_cpu;
-            if (zp.metal.enabled and std.c.getenv("ZCHEMPROP_GPU_REPORT") != null)
+            if (zp.metal.enabled and std.c.getenv("ZPROP_GPU_REPORT") != null)
                 std.debug.print("clipping, gradients ~{e}: norm rel diff {e:.2}, weights rel diff {e:.2}\n", .{ scale, rel, relDiff(p_gpu, p_cpu) });
             try std.testing.expect(rel < 1e-5);
             // The clipping coefficient then differs by the same; Adam's
@@ -624,7 +624,7 @@ test "GPU training steps (Adam, clipping, batch norm, a batch without targets) a
     const gpa = std.testing.allocator;
     const ctx = try openGpu(gpa);
     defer ctx.deinit();
-    const report = zp.metal.enabled and std.c.getenv("ZCHEMPROP_GPU_REPORT") != null;
+    const report = zp.metal.enabled and std.c.getenv("ZPROP_GPU_REPORT") != null;
     const base: net.Arch = .{ .d_v = 72, .d_e = 14, .d_h = 48, .depth = 3, .ffn_hidden = &.{32}, .task = .regression, .n_tasks = 2 };
     var bn_arch = base;
     bn_arch.batch_norm = true;

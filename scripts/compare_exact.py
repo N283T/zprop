@@ -1,4 +1,4 @@
-"""The exact track: zchemprop on the CPU against another zchemprop binary,
+"""The exact track: zprop on the CPU against another zprop binary,
 every output file byte for byte.
 
 Runs the same commands (``train`` with many option combinations and thread
@@ -10,7 +10,7 @@ change a CPU result (for instance against a build of the last release).
 Usage::
 
     zig build -Doptimize=ReleaseFast
-    uv run scripts/compare_exact.py BASELINE_BINARY [--new zig-out/bin/zchemprop]
+    uv run scripts/compare_exact.py BASELINE_BINARY [--new zig-out/bin/zprop]
 """
 
 from __future__ import annotations
@@ -95,7 +95,7 @@ def main() -> int:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     ap.add_argument("baseline")
-    ap.add_argument("--new", default=str(ROOT / "zig-out/bin/zchemprop"))
+    ap.add_argument("--new", default=str(ROOT / "zig-out/bin/zprop"))
     ap.add_argument("--n", type=int, default=600)
     args = ap.parse_args()
     WORK.mkdir(parents=True, exist_ok=True)
