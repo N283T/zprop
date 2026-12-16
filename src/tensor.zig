@@ -8,6 +8,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const gemm = @import("gemm.zig");
+const arch_ops = @import("arch_ops.zig");
 
 /// A row-major view: `data.len == rows * cols`. Does not own its memory.
 pub const Matrix = struct {
@@ -88,6 +89,40 @@ pub const Linear = struct {
     }
 };
 
+pub const LayerNorm = struct {
+    dim: usize,
+    weight: []f32,
+    bias: []f32,
+    eps: f64 = 1e-5,
+
+    pub fn deinit(self: *LayerNorm, gpa: Allocator) void {
+        gpa.free(self.weight);
+        gpa.free(self.bias);
+        self.* = undefined;
+    }
+
+    pub fn apply(self: *const LayerNorm, out: Matrix, x: Matrix) void {
+        std.debug.assert(x.cols == self.dim and out.cols == self.dim and x.rows == out.rows);
+        arch_ops.layerNormFwd(f32, x.data, self.weight, self.bias, out.data, null, null, x.rows, self.dim, self.eps);
+    }
+};
+
+pub const RmsNorm = struct {
+    dim: usize,
+    weight: []f32,
+    eps: f64 = 1e-6,
+
+    pub fn deinit(self: *RmsNorm, gpa: Allocator) void {
+        gpa.free(self.weight);
+        self.* = undefined;
+    }
+
+    pub fn apply(self: *const RmsNorm, out: Matrix, x: Matrix) void {
+        std.debug.assert(x.cols == self.dim and out.cols == self.dim and x.rows == out.rows);
+        arch_ops.rmsNormFwd(f32, x.data, self.weight, out.data, null, x.rows, self.dim, self.eps);
+    }
+};
+
 /// chemprop's activations (`chemprop.nn.utils.get_activation_function`)
 /// and the torch modules a checkpoint may carry instead of a name.
 pub const Activation = union(enum) {
@@ -100,6 +135,8 @@ pub const Activation = union(enum) {
     /// `nn.ELU(alpha)`.
     elu: f32,
     selu,
+    silu,
+    gelu,
 
     pub fn apply(self: Activation, x: Matrix) void {
         switch (self) {
@@ -127,6 +164,12 @@ pub const Activation = union(enum) {
                 const scale: f32 = 1.0507009873554804934193349852946;
                 const alpha: f32 = 1.6732632423543772848170429916717;
                 v.* = if (v.* > 0) scale * v.* else scale * alpha * expm1(v.*);
+            },
+            .silu => for (x.data) |*v| {
+                v.* = arch_ops.silu(f32, v.*);
+            },
+            .gelu => for (x.data) |*v| {
+                v.* = arch_ops.gelu(f32, v.*);
             },
         }
     }

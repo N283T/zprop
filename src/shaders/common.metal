@@ -31,12 +31,25 @@ struct Act {
     uint write_x;
 };
 
+inline float erf_approx(float x) {
+    const float ax = fabs(x);
+    if (ax < 1e-4f) return 1.1283791670955126f * x;
+    if (ax > 6.0f) return x >= 0.0f ? 1.0f : -1.0f;
+    const float t = 1.0f / (1.0f + 0.3275911f * ax);
+    const float p = ((((1.061405429f * t - 1.453152027f) * t + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t;
+    const float y = 1.0f - p * exp(-ax * ax);
+    return x >= 0.0f ? y : -y;
+}
+
 inline float act_of(uint kind, float q, float x) {
     switch (kind) {
         case 0: return x > 0.0f ? x : 0.0f;
         case 1: case 5: return x > 0.0f ? x : x * q;
         case 2: return x > 0.0f ? x : q * (exp(x) - 1.0f);
         case 3: return precise::tanh(x);
+        case 6: return x >= 0.0f ? x / (1.0f + exp(-x)) : (x * exp(x)) / (1.0f + exp(x));
+        case 7: return 0.5f * x * (1.0f + erf_approx(x * 0.70710678118654752440f));
+        case 8: return x;
         default: {
             const float scale = 1.0507009873554804934193349852946f;
             const float alpha = 1.6732632423543772848170429916717f;
@@ -50,6 +63,19 @@ inline float grad_of(uint kind, float q, float x, float y) {
         case 0: return x > 0.0f ? 1.0f : 0.0f;
         case 1: case 5: return x > 0.0f ? 1.0f : q;
         case 2: return x > 0.0f ? 1.0f : y + q;
+        case 6: {
+            if (!isfinite(x)) return isnan(x) ? x : (x > 0.0f ? 1.0f : 0.0f);
+            const float ex = x >= 0.0f ? exp(-x) : exp(x);
+            const float sig = x >= 0.0f ? 1.0f / (1.0f + ex) : ex / (1.0f + ex);
+            return sig * (1.0f + x * (1.0f - sig));
+        }
+        case 7: {
+            if (!isfinite(x)) return isnan(x) ? x : (x > 0.0f ? 1.0f : 0.0f);
+            const float cdf = 0.5f * (1.0f + erf_approx(x * 0.70710678118654752440f));
+            const float pdf = 0.39894228040143267794f * exp(-0.5f * x * x);
+            return cdf + x * pdf;
+        }
+        case 8: return 1.0f;
         default: return 1.0f - y * y;
     }
 }

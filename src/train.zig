@@ -23,6 +23,7 @@ const Metric = metrics_mod.Metric;
 const rng = @import("rng.zig");
 const writer = @import("writer.zig");
 const model_mod = @import("model.zig");
+const tensor = @import("tensor.zig");
 const Team = @import("team.zig").Team;
 const profile = @import("profile.zig");
 const gpu = @import("gpu.zig");
@@ -66,6 +67,9 @@ pub const Settings = struct {
     /// from this seed), to measure how far rounding-level differences
     /// carry a run.
     perturb_init: ?u64 = null,
+    /// Optional foundation model whose encoder (and matching learned readout)
+    /// weights initialize the trained model while FFN and BN start fresh.
+    foundation: ?*const model_mod.Model = null,
 };
 
 /// Every row of the input, featurized.
@@ -309,6 +313,87 @@ pub const Scaler = struct {
     }
 };
 
+/// Copies encoder and matching learned readout weights from `fm` into `params`.
+/// FFN and batch-norm parameters remain freshly initialized.
+pub fn copyFoundationWeights(a: net.Arch, l: net.Layout, params: []f32, fm: *const model_mod.Model) void {
+    const copyVn = struct {
+        fn f(p: []f32, vn: model_mod.VnBlock, nw: usize, w1: usize, b1: usize, w2: usize, b2: usize, te: usize) void {
+            @memcpy(p[nw..][0..vn.norm.weight.len], vn.norm.weight);
+            @memcpy(p[w1..][0..vn.mlp1.weight.len], vn.mlp1.weight);
+            if (vn.mlp1.bias) |b| @memcpy(p[b1..][0..b.len], b);
+            @memcpy(p[w2..][0..vn.mlp2.weight.len], vn.mlp2.weight);
+            if (vn.mlp2.bias) |b| @memcpy(p[b2..][0..b.len], b);
+            @memcpy(p[te..][0..vn.to_edge.weight.len], vn.to_edge.weight);
+        }
+    }.f;
+    const copyLn = struct {
+        fn f(p: []f32, ln: tensor.LayerNorm, w_off: usize, b_off: usize) void {
+            @memcpy(p[w_off..][0..ln.weight.len], ln.weight);
+            @memcpy(p[b_off..][0..ln.bias.len], ln.bias);
+        }
+    }.f;
+    const copyLin = struct {
+        fn f(p: []f32, lin: tensor.Linear, w_off: usize, b_off: ?usize) void {
+            @memcpy(p[w_off..][0..lin.weight.len], lin.weight);
+            if (b_off) |bo| if (lin.bias) |b| @memcpy(p[bo..][0..b.len], b);
+        }
+    }.f;
+
+    @memcpy(params[l.w_i..][0..fm.W_i.weight.len], fm.W_i.weight);
+    if (l.b_i) |o| if (fm.W_i.bias) |b| @memcpy(params[o..][0..b.len], b);
+    if (!a.isModern()) {
+        @memcpy(params[l.w_h..][0..fm.W_h.weight.len], fm.W_h.weight);
+        if (l.b_h) |o| if (fm.W_h.bias) |b| @memcpy(params[o..][0..b.len], b);
+    } else {
+        for (fm.modern_hops, 0..) |mh, s| {
+            @memcpy(params[l.hop_norm_w[s]..][0..mh.norm.weight.len], mh.norm.weight);
+            @memcpy(params[l.hop_wh[s]..][0..mh.W_h.weight.len], mh.W_h.weight);
+            if (mh.W_h.bias) |b| @memcpy(params[l.hop_bh[s]..][0..b.len], b);
+            @memcpy(params[l.hop_w0[s]..][0..mh.W_0.weight.len], mh.W_0.weight);
+            if (a.usesVn()) {
+                copyVn(params, mh.vn.?, l.vn_norms_w[s], l.vn_mlps_w1[s], l.vn_mlps_b1[s], l.vn_mlps_w2[s], l.vn_mlps_b2[s], l.vn_to_edges[s]);
+            }
+        }
+    }
+    if (l.hop_logits) |o| if (fm.hop_logits) |hl| @memcpy(params[o..][0..hl.len], hl);
+    if (a.mp_type == .vn_dmpnn) {
+        if (l.vn_init) |o| if (fm.vn_init) |vi| @memcpy(params[o..][0..vi.len], vi);
+        copyVn(params, fm.vn_shared.?, l.vn_norm_w.?, l.vn_mlp_w1.?, l.vn_mlp_b1.?, l.vn_mlp_w2.?, l.vn_mlp_b2.?, l.vn_to_edge.?);
+    } else if (a.isModern() and a.usesVn()) {
+        if (l.vn_init) |o| if (fm.vn_init) |vi| @memcpy(params[o..][0..vi.len], vi);
+    }
+    if (l.out_norm_w) |o| if (fm.out_norm) |on| @memcpy(params[o..][0..on.weight.len], on.weight);
+    @memcpy(params[l.w_o..][0..fm.W_o.weight.len], fm.W_o.weight);
+    if (fm.W_o.bias) |b| @memcpy(params[l.b_o..][0..b.len], b);
+    if (l.prelu) |o| if (fm.tau == .prelu and fm.tau.prelu.len == 1) {
+        params[o] = fm.tau.prelu[0];
+    };
+    if (a.aggregation.isLearned() and std.mem.eql(u8, @tagName(a.aggregation), @tagName(fm.agg))) {
+        switch (fm.agg) {
+            .mean_sum, .pna_sum => |proj| copyLin(params, proj, l.agg_proj_w.?, l.agg_proj_b),
+            .pna_log, .pna_dual, .pna_dual_smooth, .pna_dual_balanced => |pr| {
+                const nm = pr.norms.?;
+                copyLn(params, nm.ln_mean, l.agg_ln_mean_w.?, l.agg_ln_mean_b.?);
+                copyLn(params, nm.ln_max, l.agg_ln_max_w.?, l.agg_ln_max_b.?);
+                copyLn(params, nm.ln_std, l.agg_ln_std_w.?, l.agg_ln_std_b.?);
+                if (nm.ln_sum) |ls| copyLn(params, ls, l.agg_ln_sum_w.?, l.agg_ln_sum_b.?);
+                copyLin(params, pr.proj, l.agg_proj_w.?, l.agg_proj_b);
+            },
+            .gated_attn_sum => |ga| {
+                copyLin(params, ga.gate_w1, l.agg_gate_w1.?, l.agg_gate_b1);
+                copyLin(params, ga.gate_w2, l.agg_gate_w2.?, l.agg_gate_b2);
+                copyLin(params, ga.val_proj, l.agg_val_w.?, l.agg_val_b);
+                copyLin(params, ga.proj, l.agg_proj_w.?, l.agg_proj_b);
+            },
+            .gem_sum => |gm| {
+                @memcpy(params[l.agg_p_logit.?..][0..gm.p_logit.len], gm.p_logit);
+                copyLin(params, gm.proj, l.agg_proj_w.?, l.agg_proj_b);
+            },
+            .mean, .sum, .norm, .attentive => {},
+        }
+    }
+}
+
 /// Everything shared by the models of one replicate.
 pub const Replicate = struct {
     env: Env,
@@ -369,6 +454,7 @@ pub const Replicate = struct {
         const params = try gpa.alloc(f32, l.total);
         defer gpa.free(params);
         net.initParams(a, l, params, seed);
+        if (s.foundation) |fm| copyFoundationWeights(a, l, params, fm);
         if (s.perturb_init) |ps| {
             var g = std.Random.DefaultPrng.init(ps +% j);
             const r = g.random();
@@ -527,8 +613,7 @@ pub const Replicate = struct {
                 }
             }
             if (gt) |*t| {
-                // The step losses (GPU sums) and the parameters, once the
-                // epoch's steps have completed.
+                // The step losses (GPU sums), once the epoch's steps have completed.
                 const slots = try t.lossSlots(spe);
                 for (slots, gpu_counts, gpu_lrs) |total, count, step_lr| {
                     const ls: loss_mod.Sum = .{ .total = total, .count = count };
@@ -539,7 +624,6 @@ pub const Replicate = struct {
                         try tr.count.append(arena, ls.count);
                     }
                 }
-                try t.readParams(params, bn_mean, bn_var);
             }
             const train_loss = epoch_loss.value();
             var row: EpochRow = .{
@@ -575,15 +659,19 @@ pub const Replicate = struct {
             if (better) {
                 best_score = cur;
                 best_epoch = epoch;
-                @memcpy(best, params);
-                @memcpy(best_bn_mean, bn_mean);
-                @memcpy(best_bn_var, bn_var);
+                if (gt) |*t| {
+                    try t.readParams(best, best_bn_mean, best_bn_var);
+                } else {
+                    @memcpy(best, params);
+                    @memcpy(best_bn_mean, bn_mean);
+                    @memcpy(best_bn_var, bn_var);
+                }
                 best_bn_batches = bn.batches;
             }
             if (!env.quiet) try self.logEpoch(j, row);
             if (memlog) {
                 const gpu_bytes: usize = if (env.gpu) |ctx| ctx.dev.allocatedBytes() else 0;
-                env.log.print("zprop: memory after epoch {d}: GPU allocated {d:.1} MB, process resident {d:.1} MB\n", .{ epoch, @as(f64, @floatFromInt(gpu_bytes)) / 1048576, @as(f64, @floatFromInt(@import("metal.zig").residentBytes())) / 1048576 }) catch {};
+                env.log.print("zprop: memory after epoch {d}: GPU allocated {d:.1} MB, process resident {d:.1} MB\n", .{ epoch, @as(f64, @floatFromInt(gpu_bytes)) / 1048576, @as(f64, @floatFromInt(gpu.residentBytes())) / 1048576 }) catch {};
             }
             // Early stopping (a non-finite value stops at once).
             const raw: f32 = @floatCast(monitored);
@@ -736,7 +824,9 @@ pub const Replicate = struct {
             set ^= 1;
         }
         try ctx.drain();
-        const outs = t.eval_out.?.slice(f32)[0 .. rows.len * width];
+        const outs = try gpa.alloc(f32, rows.len * width);
+        defer gpa.free(outs);
+        try ctx.readBuf(f32, outs, t.eval_out.?, 0);
         const preds = try gpa.alloc(f64, rows.len * width);
         errdefer gpa.free(preds);
         const targets = try gpa.alloc(f32, rows.len * tt);
@@ -884,7 +974,7 @@ test "GPU validation (evaluateGpu, eval-mode batch norm) against the CPU's evalu
     const gpa = testing.allocator;
     var diag: gpu.Diag = .{};
     const ctx = gpu.Context.init(gpa, &diag) catch |err| {
-        if (err == error.MetalUnavailable) return error.SkipZigTest;
+        if (gpu.isUnavailable(err)) return error.SkipZigTest;
         return err;
     };
     defer ctx.deinit();

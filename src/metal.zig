@@ -30,42 +30,25 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const Allocator = std.mem.Allocator;
+const types = @import("gpu_types.zig");
 
 /// Whether this build can use Metal at all.
 pub const enabled = builtin.os.tag == .macos and builtin.cpu.arch == .aarch64;
 
-pub const Error = error{
-    /// No Metal device, not an Apple GPU, or Metal could not be loaded.
-    MetalUnavailable,
-    ShaderCompileFailed,
-    PipelineFailed,
-    GpuOutOfMemory,
-    /// A command buffer ended with an error (the message is in `Diag`).
-    GpuCommandFailed,
-    /// An array would have more elements than the kernels' 32-bit indices
-    /// reach (the message names the option to lower).
-    GpuBatchTooLarge,
+pub const Error = types.Error;
+pub const Diag = types.Diag;
+pub const Size = types.Size;
+
+pub const HostBuffer = struct {
+    pub fn slice(_: HostBuffer) []u8 {
+        return &.{};
+    }
+    pub fn deinit(_: HostBuffer) void {}
 };
 
 pub const Id = *anyopaque;
 pub const Sel = *anyopaque;
-
-/// A message for the user: the last Metal failure, with Metal's own text.
-pub const Diag = struct {
-    buf: [1024]u8 = undefined,
-    len: usize = 0,
-
-    pub fn message(self: *const Diag) []const u8 {
-        return self.buf[0..self.len];
-    }
-
-    pub fn set(self: *Diag, comptime fmt: []const u8, args: anytype) void {
-        const s = std.fmt.bufPrint(&self.buf, fmt, args) catch self.buf[0..];
-        self.len = s.len;
-    }
-};
-
-pub const Size = extern struct { width: usize, height: usize = 1, depth: usize = 1 };
 
 /// The Objective-C runtime and the Metal entry points, loaded once.
 const Runtime = struct {
@@ -207,9 +190,19 @@ pub const Buffer = struct {
     /// the GPU see the same bytes).
     ptr: [*]u8,
     len: usize,
+    base_off: usize = 0,
 
     pub fn deinit(self: Buffer) void {
         release(self.obj);
+    }
+
+    pub fn same(self: Buffer, other: Buffer) bool {
+        return self.obj == other.obj and self.base_off == other.base_off;
+    }
+
+    pub fn sub(self: Buffer, byte_off: usize, len: usize) Buffer {
+        std.debug.assert(byte_off + len <= self.len);
+        return .{ .obj = self.obj, .ptr = self.ptr + byte_off, .len = len, .base_off = self.base_off + byte_off };
     }
 
     pub fn slice(self: Buffer, comptime T: type) []T {
@@ -222,6 +215,10 @@ pub const Pipeline = struct {
     obj: Id,
     max_threads: usize,
     simd_width: usize,
+
+    pub fn deinit(self: Pipeline) void {
+        release(self.obj);
+    }
 };
 
 pub const Device = struct {
@@ -235,7 +232,8 @@ pub const Device = struct {
 
     /// Opens the system's default GPU, checks that it is an Apple GPU of
     /// family Apple7 or later, and compiles `source`.
-    pub fn open(source: [:0]const u8, diag: *Diag) Error!Device {
+    pub fn open(gpa: Allocator, source: [:0]const u8, diag: *Diag) Error!Device {
+        _ = gpa;
         if (comptime !enabled) {
             diag.set("Metal is only available on Apple silicon Macs (aarch64 macOS); this build is for {t}-{t}", .{ builtin.cpu.arch, builtin.os.tag });
             return error.MetalUnavailable;
@@ -307,6 +305,48 @@ pub const Device = struct {
         return self.name_buf[0..self.name_len];
     }
 
+    pub fn backendName(_: *const Device) []const u8 {
+        return "Metal";
+    }
+
+    pub fn smCount(_: *const Device) usize {
+        return 20;
+    }
+
+    pub fn hasTensorCores(_: *const Device) bool {
+        return false;
+    }
+
+    pub fn needsStaging(_: *const Device) bool {
+        return false;
+    }
+
+    pub fn hostBuffer(_: *Device, _: usize, _: *Diag) Error!HostBuffer {
+        return .{};
+    }
+
+    pub fn markUploadReady(_: *Device, _: *Diag) Error!void {}
+
+    pub fn writeBufAsync(_: *Device, dst: Buffer, off_bytes: usize, src: []const u8, _: *Diag) Error!void {
+        if (src.len == 0) return;
+        std.debug.assert(off_bytes + src.len <= dst.len);
+        @memcpy(dst.ptr[off_bytes .. off_bytes + src.len], src);
+    }
+
+    pub fn syncUploads(_: *Device, _: *Diag) Error!void {}
+
+    pub fn readBuf(_: *Device, dst: []u8, src: Buffer, off_bytes: usize, _: *Diag) Error!void {
+        if (dst.len == 0) return;
+        std.debug.assert(off_bytes + dst.len <= src.len);
+        @memcpy(dst, src.ptr[off_bytes .. off_bytes + dst.len]);
+    }
+
+    pub fn zeroBuf(_: *Device, dst: Buffer, off_bytes: usize, len_bytes: usize, _: *Diag) Error!void {
+        if (len_bytes == 0) return;
+        std.debug.assert(off_bytes + len_bytes <= dst.len);
+        @memset(dst.ptr[off_bytes .. off_bytes + len_bytes], 0);
+    }
+
     /// Bytes the GPU driver has allocated for this process.
     pub fn allocatedBytes(self: *const Device) usize {
         if (comptime !enabled) return 0;
@@ -359,7 +399,7 @@ pub const Device = struct {
 
     /// A new command buffer (autoreleased; it does not retain the buffers
     /// bound to it).
-    pub fn commandBuffer(self: *Device, diag: *Diag) Error!CommandBuffer {
+    pub fn commandBuffer(self: *Device, _: bool, diag: *Diag) Error!CommandBuffer {
         if (comptime !enabled) return error.MetalUnavailable;
         const cb = send(fn (Id, Sel) callconv(.c) ?Id)(self.queue, sel("commandBufferWithUnretainedReferences")) orelse {
             diag.set("cannot create a Metal command buffer", .{});
@@ -376,7 +416,7 @@ pub const CommandBuffer = struct {
 
     /// A compute encoder whose dispatches run one after the other
     /// (`MTLDispatchTypeSerial`): each sees the writes of the ones before.
-    pub fn encoder(self: CommandBuffer, diag: *Diag) Error!Encoder {
+    pub fn encoder(self: CommandBuffer, _: *?Error, diag: *Diag) Error!Encoder {
         const e = send(fn (Id, Sel) callconv(.c) ?Id)(self.obj, sel("computeCommandEncoder")) orelse {
             diag.set("cannot create a Metal compute encoder", .{});
             return error.GpuCommandFailed;
@@ -395,6 +435,8 @@ pub const CommandBuffer = struct {
     pub fn releaseIt(self: CommandBuffer) void {
         release(self.obj);
     }
+
+    pub fn abandon(_: CommandBuffer) void {}
 
     pub fn status(self: CommandBuffer) Status {
         return @fromBackingInt(@intCast(send(fn (Id, Sel) callconv(.c) usize)(self.obj, sel("status"))));
@@ -431,42 +473,42 @@ pub const CommandBuffer = struct {
 pub const Encoder = struct {
     obj: Id,
 
-    pub fn setPipeline(self: Encoder, p: Pipeline) void {
+    pub fn setPipeline(self: *const Encoder, p: Pipeline) void {
         send(fn (Id, Sel, Id) callconv(.c) void)(self.obj, sel("setComputePipelineState:"), p.obj);
     }
 
-    pub fn setBuffer(self: Encoder, b: Buffer, offset: usize, index: usize) void {
+    pub fn setBuffer(self: *const Encoder, b: Buffer, offset: usize, index: usize) void {
         std.debug.assert(offset <= b.len);
-        send(fn (Id, Sel, Id, usize, usize) callconv(.c) void)(self.obj, sel("setBuffer:offset:atIndex:"), b.obj, offset, index);
+        send(fn (Id, Sel, Id, usize, usize) callconv(.c) void)(self.obj, sel("setBuffer:offset:atIndex:"), b.obj, b.base_off + offset, index);
     }
 
     /// Small constant data (at most 4 KB), copied into the command buffer.
-    pub fn setBytes(self: Encoder, bytes: []const u8, index: usize) void {
+    pub fn setBytes(self: *const Encoder, bytes: []const u8, index: usize) void {
         std.debug.assert(bytes.len <= 4096);
         send(fn (Id, Sel, *const anyopaque, usize, usize) callconv(.c) void)(self.obj, sel("setBytes:length:atIndex:"), bytes.ptr, bytes.len, index);
     }
 
-    pub fn setThreadgroupMemory(self: Encoder, len: usize, index: usize) void {
+    pub fn setThreadgroupMemory(self: *const Encoder, len: usize, index: usize) void {
         send(fn (Id, Sel, usize, usize) callconv(.c) void)(self.obj, sel("setThreadgroupMemoryLength:atIndex:"), len, index);
     }
 
-    pub fn dispatchGroups(self: Encoder, groups: Size, threads: Size) void {
+    pub fn dispatchGroups(self: *const Encoder, groups: Size, threads: Size) void {
         send(fn (Id, Sel, Size, Size) callconv(.c) void)(self.obj, sel("dispatchThreadgroups:threadsPerThreadgroup:"), groups, threads);
     }
 
     /// `n` threads in all (the last threadgroup may be partial).
-    pub fn dispatchThreads(self: Encoder, n: Size, threads: Size) void {
+    pub fn dispatchThreads(self: *const Encoder, n: Size, threads: Size) void {
         send(fn (Id, Sel, Size, Size) callconv(.c) void)(self.obj, sel("dispatchThreads:threadsPerThreadgroup:"), n, threads);
     }
 
-    pub fn end(self: Encoder) void {
+    pub fn end(self: *const Encoder) void {
         send(fn (Id, Sel) callconv(.c) void)(self.obj, sel("endEncoding"));
     }
 };
 
 test "Metal device opens or is unavailable with a reason" {
     var diag: Diag = .{};
-    var dev = Device.open("kernel void k(device float *x [[buffer(0)]], uint i [[thread_position_in_grid]]) { x[i] = x[i] * 2 + 1; }", &diag) catch |err| {
+    var dev = Device.open(std.testing.allocator, "kernel void k(device float *x [[buffer(0)]], uint i [[thread_position_in_grid]]) { x[i] = x[i] * 2 + 1; }", &diag) catch |err| {
         try std.testing.expect(err == error.MetalUnavailable);
         try std.testing.expect(diag.message().len > 0);
         return error.SkipZigTest;
@@ -475,12 +517,13 @@ test "Metal device opens or is unavailable with a reason" {
     const pool = AutoreleasePool.push();
     defer pool.pop();
     const p = try dev.pipeline("k", &diag);
-    defer release(p.obj);
+    defer p.deinit();
     const b = try dev.buffer(64 * 4, &diag);
     defer b.deinit();
     for (b.slice(f32)[0..64], 0..) |*x, i| x.* = @floatFromInt(i);
-    const cb = try dev.commandBuffer(&diag);
-    const e = try cb.encoder(&diag);
+    const cb = try dev.commandBuffer(true, &diag);
+    var failed: ?Error = null;
+    var e = try cb.encoder(&failed, &diag);
     e.setPipeline(p);
     e.setBuffer(b, 0, 0);
     e.dispatchThreads(.{ .width = 64 }, .{ .width = 32 });
@@ -490,6 +533,6 @@ test "Metal device opens or is unavailable with a reason" {
     for (b.slice(f32)[0..64], 0..) |x, i| try std.testing.expectEqual(@as(f32, @floatFromInt(2 * i + 1)), x);
     // A compile error is reported with Metal's message.
     var d2: Diag = .{};
-    try std.testing.expectError(error.ShaderCompileFailed, Device.open("kernel void broken(", &d2));
+    try std.testing.expectError(error.ShaderCompileFailed, Device.open(std.testing.allocator, "kernel void broken(", &d2));
     try std.testing.expect(std.mem.indexOf(u8, d2.message(), "do not compile") != null);
 }

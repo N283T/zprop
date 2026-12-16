@@ -142,17 +142,27 @@ fn Kernel(comptime T: type, comptime variant: Variant) type {
         const MC: usize = if (variant == .sme) MR * 4 else MR * 8;
 
         /// `acc += Ap * Bp` over `kc`, Ap packed `MR` wide, Bp `NR` wide.
+        inline fn microStep(ap: [*]const T, bp: [*]const T, acc: *[MR][NV]V) void {
+            var b: [NV]V = undefined;
+            inline for (0..NV) |v| b[v] = bp[v * vlen ..][0..vlen].*;
+            inline for (0..MR) |r| {
+                const s: V = @splat(ap[r]);
+                inline for (0..NV) |v| acc[r][v] = madd(V, s, b[v], acc[r][v]);
+            }
+        }
+
         inline fn micro(kc: usize, ap: [*]const T, bp: [*]const T, acc: *[MR][NV]V) void {
+            @setEvalBranchQuota(4000);
             var a_ptr = ap;
             var b_ptr = bp;
             var k: usize = 0;
+            while (k + 4 <= kc) : (k += 4) {
+                inline for (0..4) |u| microStep(a_ptr + u * MR, b_ptr + u * NR, acc);
+                a_ptr += 4 * MR;
+                b_ptr += 4 * NR;
+            }
             while (k < kc) : (k += 1) {
-                var b: [NV]V = undefined;
-                inline for (0..NV) |v| b[v] = b_ptr[v * vlen ..][0..vlen].*;
-                inline for (0..MR) |r| {
-                    const s: V = @splat(a_ptr[r]);
-                    inline for (0..NV) |v| acc[r][v] = madd(V, s, b[v], acc[r][v]);
-                }
+                microStep(a_ptr, b_ptr, acc);
                 a_ptr += MR;
                 b_ptr += NR;
             }
@@ -272,15 +282,21 @@ fn gemmWith(
     const pack: PackCtx = .{ .b = b, .bp = bp, .kk = kk };
     if (parallel) |t| t.run(panels, pack, PackCtx.task) else for (0..panels) |p| PackCtx.task(pack, 0, p);
 
-    const row_tiles = (n + K.MC - 1) / K.MC;
+    const workers = if (parallel) |t| (if (variant == .sme) @min(t.count(), sme_threads) else t.count()) else 1;
+    var mc: usize = K.MC;
+    if (parallel != null) {
+        while (mc > K.MR and ((n + mc - 1) / mc) * ((m + K.NR - 1) / K.NR) < 2 * workers) {
+            mc = @max(K.MR, roundUp(mc / 2, K.MR));
+        }
+    }
+    const row_tiles = (n + mc - 1) / mc;
     // Column tiles: narrower when there are few row tiles, so that a
     // product with a short C (a weight gradient) still has enough tasks.
     var nc: usize = roundUp(m, K.NR);
-    if (parallel) |t| if (row_tiles < 2 * t.count()) {
-        const workers = if (variant == .sme) @min(t.count(), sme_threads) else t.count();
+    if (parallel != null and row_tiles < 2 * workers) {
         const want = (2 * workers + row_tiles - 1) / row_tiles;
-        nc = @max(K.NR * 2, roundUp((m + want - 1) / want, K.NR));
-    };
+        nc = @max(K.NR, roundUp((m + want - 1) / want, K.NR));
+    }
     const col_tiles = (m + nc - 1) / nc;
     const Ctx = struct {
         c: Out(T),
@@ -289,15 +305,16 @@ fn gemmWith(
         init: Init,
         bias: ?[]const T,
         ws: *Workspace(T),
+        mc: usize,
         nc: usize,
         col_tiles: usize,
         fn task(ctx: @This(), worker: usize, i: usize) void {
-            const ic = (i / ctx.col_tiles) * K.MC;
+            const ic = (i / ctx.col_tiles) * ctx.mc;
             const jc = (i % ctx.col_tiles) * ctx.nc;
             macroTile(T, variant, ctx, ctx.ws.a[worker], ic, jc);
         }
     };
-    const ctx: Ctx = .{ .c = c, .a = a, .bp = bp, .init = init, .bias = bias, .ws = ws, .nc = nc, .col_tiles = col_tiles };
+    const ctx: Ctx = .{ .c = c, .a = a, .bp = bp, .init = init, .bias = bias, .ws = ws, .mc = mc, .nc = nc, .col_tiles = col_tiles };
     const tiles = row_tiles * col_tiles;
     const t = parallel orelse {
         for (0..tiles) |i| Ctx.task(ctx, 0, i);
@@ -348,7 +365,7 @@ fn startC(comptime T: type, c: Out(T), r0: usize, r1: usize, c0: usize, c1: usiz
 fn macroTile(comptime T: type, comptime variant: Variant, ctx: anytype, abuf: []T, ic: usize, jc: usize) void {
     const K = Kernel(T, variant);
     const c = ctx.c;
-    const mc = @min(K.MC, c.rows - ic);
+    const mc = @min(ctx.mc, c.rows - ic);
     const ncols = @min(ctx.nc, c.cols - jc);
     // Starting from zero, the first k block need not read C: the kernels
     // start their accumulators at zero (the same sums, without zeroing C
@@ -564,6 +581,13 @@ inline fn tile(comptime T: type, comptime variant: Variant, c: Out(T), r0: usize
     if (!load_c) {
         acc = @splat(@splat(@splat(0)));
         K.micro(kc, ap, bp, &acc);
+        if (mr == K.MR and nr == K.NR) {
+            inline for (0..K.MR) |r| {
+                const row = c.data.ptr + (r0 + r) * c.ld + c0;
+                inline for (0..K.NV) |v| row[v * K.vlen ..][0..K.vlen].* = acc[r][v];
+            }
+            return;
+        }
         var buf: [K.MR][K.NR]T = undefined;
         inline for (0..K.MR) |r| {
             inline for (0..K.NV) |v| buf[r][v * K.vlen ..][0..K.vlen].* = acc[r][v];
@@ -669,13 +693,29 @@ fn packPanelB(comptime T: type, comptime variant: Variant, dst: []T, b: Operand(
         }
     } else {
         // B(k, c) = data[c * ld + k]: a row of the stored matrix per column.
-        for (0..K.NR) |cc| {
-            if (cc < cols) {
-                const src = b.data[(c0 + cc) * b.ld ..][0..kk];
-                for (src, 0..) |x, k| dst[k * K.NR + cc] = x;
-            } else {
-                for (0..kk) |k| dst[k * K.NR + cc] = 0;
+        var cc: usize = 0;
+        while (cc + 4 <= cols) : (cc += 4) {
+            const b0 = b.data.ptr + (c0 + cc) * b.ld;
+            var k: usize = 0;
+            while (k + 4 <= kk) : (k += 4) {
+                const t = transpose4(T, .{
+                    (b0 + k)[0..4].*,
+                    (b0 + b.ld + k)[0..4].*,
+                    (b0 + 2 * b.ld + k)[0..4].*,
+                    (b0 + 3 * b.ld + k)[0..4].*,
+                });
+                inline for (0..4) |j| dst[(k + j) * K.NR + cc ..][0..4].* = t[j];
             }
+            while (k < kk) : (k += 1) {
+                inline for (0..4) |i| dst[k * K.NR + cc + i] = b0[i * b.ld + k];
+            }
+        }
+        while (cc < cols) : (cc += 1) {
+            const src = b.data[(c0 + cc) * b.ld ..][0..kk];
+            for (src, 0..) |x, k| dst[k * K.NR + cc] = x;
+        }
+        if (cols < K.NR) {
+            for (0..kk) |k| @memset(dst[k * K.NR + cols .. k * K.NR + K.NR], 0);
         }
     }
 }

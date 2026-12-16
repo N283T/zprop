@@ -6,8 +6,8 @@
 //!   executing anything
 //! - `model`: loading a chemprop model and its forward pass
 //! - `tensor`: the matrices and layer primitives
-//! - `net`, `train`: training on the CPU; `metal`, `gpu`, `gpu_train`,
-//!   `gpu_model`: training and inference on the Apple GPU
+//! - `net`, `train`: training on the CPU; `metal`, `cuda`, `gpu`, `gpu_train`,
+//!   `gpu_model`: training and inference on the GPU (Metal or CUDA)
 
 pub const featurize = @import("featurize.zig");
 pub const model = @import("model.zig");
@@ -16,6 +16,7 @@ pub const torchfile = @import("torchfile.zig");
 pub const pickle = @import("pickle.zig");
 pub const zip = @import("zip.zig");
 pub const csv = @import("csv.zig");
+pub const arch_ops = @import("arch_ops.zig");
 pub const gemm = @import("gemm.zig");
 pub const team = @import("team.zig");
 pub const rng = @import("rng.zig");
@@ -28,6 +29,7 @@ pub const writer = @import("writer.zig");
 pub const profile = @import("profile.zig");
 pub const outfile = @import("outfile.zig");
 pub const metal = @import("metal.zig");
+pub const cuda = @import("cuda.zig");
 pub const gpu = @import("gpu.zig");
 pub const gpu_train = @import("gpu_train.zig");
 pub const gpu_model = @import("gpu_model.zig");
@@ -40,6 +42,7 @@ test {
     _ = pickle;
     _ = zip;
     _ = csv;
+    _ = arch_ops;
     _ = gemm;
     _ = team;
     _ = rng;
@@ -52,6 +55,7 @@ test {
     _ = profile;
     _ = outfile;
     _ = metal;
+    _ = cuda;
     _ = gpu;
     _ = gpu_train;
     _ = gpu_model;

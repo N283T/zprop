@@ -16,7 +16,11 @@ const tensor = @import("tensor.zig");
 const Matrix = tensor.Matrix;
 const Buffer = tensor.Buffer;
 const Linear = tensor.Linear;
+const LayerNorm = tensor.LayerNorm;
+const RmsNorm = tensor.RmsNorm;
 const Activation = tensor.Activation;
+const arch_ops = @import("arch_ops.zig");
+const net = @import("net.zig");
 const gemm_mod = @import("gemm.zig");
 const featurize = @import("featurize.zig");
 const AtomMode = featurize.AtomMode;
@@ -26,7 +30,46 @@ const TorchFile = torchfile.TorchFile;
 const pickle = @import("pickle.zig");
 const Value = pickle.Value;
 
+pub const MpType = net.MpType;
 pub const MessagePassing = enum { bond, atom };
+
+pub const PnaNorms = struct {
+    ln_mean: LayerNorm,
+    ln_max: LayerNorm,
+    ln_std: LayerNorm,
+    ln_sum: ?LayerNorm = null,
+};
+
+pub const PnaReadout = struct {
+    norms: ?PnaNorms = null,
+    proj: Linear,
+};
+
+pub const GatedAttnReadout = struct {
+    gate_w1: Linear,
+    gate_w2: Linear,
+    val_proj: Linear,
+    proj: Linear,
+};
+
+pub const GemReadout = struct {
+    p_logit: []f32,
+    proj: Linear,
+};
+
+pub const VnBlock = struct {
+    norm: RmsNorm,
+    mlp1: Linear,
+    mlp2: Linear,
+    to_edge: Linear,
+};
+
+pub const ModernHop = struct {
+    norm: RmsNorm,
+    W_h: Linear,
+    W_0: Linear,
+    vn: ?VnBlock = null,
+};
 
 pub const Aggregation = union(enum) {
     mean,
@@ -36,6 +79,14 @@ pub const Aggregation = union(enum) {
     /// `AttentiveAggregation`: a softmax over the atoms of each molecule of
     /// `exp(W h)`.
     attentive: Linear,
+    mean_sum: Linear,
+    pna_sum: Linear,
+    pna_log: PnaReadout,
+    pna_dual: PnaReadout,
+    pna_dual_smooth: PnaReadout,
+    pna_dual_balanced: PnaReadout,
+    gated_attn_sum: GatedAttnReadout,
+    gem_sum: GemReadout,
 };
 
 pub const Predictor = enum {
@@ -107,6 +158,8 @@ pub const BatchNorm = struct {
 pub const Model = struct {
     atom_mode: AtomMode,
     message_passing: MessagePassing,
+    mp_type: MpType = .dmpnn,
+    is_encoder_only: bool = false,
     d_v: usize,
     d_e: usize,
     d_h: usize,
@@ -116,6 +169,11 @@ pub const Model = struct {
     W_i: Linear,
     W_h: Linear,
     W_o: Linear,
+    hop_logits: ?[]f32 = null,
+    vn_init: ?[]f32 = null,
+    vn_shared: ?VnBlock = null,
+    modern_hops: []ModernHop = &.{},
+    out_norm: ?RmsNorm = null,
     V_scale: ?FeatureScale = null,
     E_scale: ?FeatureScale = null,
     agg: Aggregation,
@@ -216,6 +274,7 @@ pub fn load(gpa: Allocator, bytes: []const u8, options: LoadOptions, diag: *Diag
     var loader: Loader = .{ .gpa = gpa, .file = &file, .diag = diag, .arena = .init(gpa) };
     errdefer loader.arena.deinit();
     defer loader.used.deinit(gpa);
+    defer loader.agg_used.deinit(gpa);
     return loader.build(options);
 }
 
@@ -226,6 +285,8 @@ const Loader = struct {
     arena: std.heap.ArenaAllocator,
     state: Value = .none,
     used: std.StringHashMapUnmanaged(void) = .empty,
+    agg_state: Value = .none,
+    agg_used: std.StringHashMapUnmanaged(void) = .empty,
 
     fn unsupported(self: *Loader, comptime fmt: []const u8, args: anytype) LoadError {
         self.diag.set("unsupported model: " ++ fmt, args);
@@ -331,10 +392,11 @@ const Loader = struct {
         try self.used.put(self.gpa, try self.arena.allocator().dupe(u8, key), {});
     }
 
-    /// A tensor of the state dict with the given shape, as f32.
-    fn tensorOf(self: *Loader, key: []const u8, shape: []const u64) LoadError![]f32 {
-        const v = self.state.get(key) orelse return self.invalid("no tensor '{s}' in the state dict", .{key});
-        try self.markUsed(key);
+    fn tensorFrom(self: *Loader, dict_v: Value, used_map: *std.StringHashMapUnmanaged(void), key: []const u8, shape: []const u64) LoadError![]f32 {
+        const v = dict_v.get(key) orelse return self.invalid("no tensor '{s}' in the state dict", .{key});
+        if (!used_map.contains(key)) {
+            try used_map.put(self.gpa, try self.arena.allocator().dupe(u8, key), {});
+        }
         return self.file.floats(self.arena.allocator(), v, shape) catch |err| switch (err) {
             error.TensorShapeMismatch => {
                 const t = self.file.tensor(v) catch return err;
@@ -345,18 +407,49 @@ const Loader = struct {
         };
     }
 
+    /// A tensor of the state dict with the given shape, as f32.
+    fn tensorOf(self: *Loader, key: []const u8, shape: []const u64) LoadError![]f32 {
+        return self.tensorFrom(self.state, &self.used, key, shape);
+    }
+
     fn linear(self: *Loader, prefix: []const u8, in: usize, out: usize, with_bias: bool) LoadError!Linear {
+        return self.linearFrom(self.state, &self.used, prefix, in, out, with_bias);
+    }
+
+    fn linearFrom(self: *Loader, dict_v: Value, used_map: *std.StringHashMapUnmanaged(void), prefix: []const u8, in: usize, out: usize, with_bias: bool) LoadError!Linear {
         var buf: [128]u8 = undefined;
         const wkey = std.fmt.bufPrint(&buf, "{s}.weight", .{prefix}) catch unreachable;
-        const w = try self.tensorOf(wkey, &.{ out, in });
+        const w = try self.tensorFrom(dict_v, used_map, wkey, &.{ out, in });
         var b: ?[]f32 = null;
         const bkey = try std.fmt.allocPrint(self.arena.allocator(), "{s}.bias", .{prefix});
         if (with_bias) {
-            b = try self.tensorOf(bkey, &.{out});
-        } else if (self.has(bkey)) {
+            b = try self.tensorFrom(dict_v, used_map, bkey, &.{out});
+        } else if (dict_v.get(bkey) != null) {
             return self.invalid("'{s}' present for a layer without bias", .{bkey});
         }
         return Linear.init(self.arena.allocator(), in, out, w, b);
+    }
+
+    fn layerNormFrom(self: *Loader, dict_v: Value, used_map: *std.StringHashMapUnmanaged(void), prefix: []const u8, dim: usize) LoadError!LayerNorm {
+        const a = self.arena.allocator();
+        const wk = try std.fmt.allocPrint(a, "{s}.weight", .{prefix});
+        const bk = try std.fmt.allocPrint(a, "{s}.bias", .{prefix});
+        return .{ .dim = dim, .weight = try self.tensorFrom(dict_v, used_map, wk, &.{dim}), .bias = try self.tensorFrom(dict_v, used_map, bk, &.{dim}) };
+    }
+
+    fn rmsNormFrom(self: *Loader, dict_v: Value, used_map: *std.StringHashMapUnmanaged(void), prefix: []const u8, dim: usize) LoadError!RmsNorm {
+        const a = self.arena.allocator();
+        const wk = try std.fmt.allocPrint(a, "{s}.weight", .{prefix});
+        return .{ .dim = dim, .weight = try self.tensorFrom(dict_v, used_map, wk, &.{dim}) };
+    }
+
+    fn tensorVecOrRow(self: *Loader, key: []const u8, len: usize) LoadError![]f32 {
+        const v = self.state.get(key) orelse return self.invalid("no tensor '{s}' in the state dict", .{key});
+        const ref = try self.file.tensor(v);
+        if (ref.shape.len == 2 and ref.shape[0] == 1 and ref.shape[1] == len) {
+            return self.tensorOf(key, &.{ 1, len });
+        }
+        return self.tensorOf(key, &.{len});
     }
 
     fn activation(self: *Loader, v: ?Value, comptime where: []const u8, prelu_key: ?[]const u8, width: usize) LoadError!Activation {
@@ -384,6 +477,8 @@ const Loader = struct {
         if (std.mem.eql(u8, n, "relu")) return .relu;
         if (std.mem.eql(u8, n, "tanh")) return .tanh;
         if (std.mem.eql(u8, n, "selu")) return .selu;
+        if (std.mem.eql(u8, n, "silu")) return .silu;
+        if (std.mem.eql(u8, n, "gelu")) return .gelu;
         if (std.mem.eql(u8, n, "leakyrelu")) {
             const slope: f64 = if (module) |o| try self.moduleFloat(o, where, "negative_slope") else 0.1;
             return .{ .leaky_relu = @floatCast(slope) };
@@ -424,36 +519,207 @@ const Loader = struct {
 
     // --- the model ----------------------------------------------------------
 
+    fn strOpt(self: *Loader, parent: Value, comptime where: []const u8, key: []const u8, default: ?[]const u8) LoadError![]const u8 {
+        const v = parent.get(key) orelse return default orelse self.invalid("no '{s}' in {s}", .{ key, where });
+        return switch (v) {
+            .string => |s| s,
+            .none => default orelse self.invalid("'{s}' in {s} is None", .{ key, where }),
+            else => self.invalid("'{s}' in {s} is not a string", .{ key, where }),
+        };
+    }
+
+    fn loadVnBlock(self: *Loader, prefix: []const u8, d_h: usize) LoadError!VnBlock {
+        const a = self.arena.allocator();
+        return .{
+            .norm = try self.rmsNormFrom(self.state, &self.used, try std.fmt.allocPrint(a, "{s}norm", .{prefix}), d_h),
+            .mlp1 = try self.linear(try std.fmt.allocPrint(a, "{s}mlp.0", .{prefix}), d_h, d_h, true),
+            .mlp2 = try self.linear(try std.fmt.allocPrint(a, "{s}mlp.2", .{prefix}), d_h, d_h, true),
+            .to_edge = try self.linear(try std.fmt.allocPrint(a, "{s}to_edge", .{prefix}), d_h, d_h, false),
+        };
+    }
+
+    fn loadLearnedAgg(self: *Loader, agg_v: Value, agg_name: []const u8, d_h: usize) LoadError!Aggregation {
+        const a = self.arena.allocator();
+        _ = a;
+        if (std.mem.eql(u8, agg_name, "mean_sum")) {
+            return .{ .mean_sum = try self.linearFrom(agg_v, &self.agg_used, "proj", 2 * d_h, d_h, true) };
+        }
+        if (std.mem.eql(u8, agg_name, "pna_sum")) {
+            return .{ .pna_sum = try self.linearFrom(agg_v, &self.agg_used, "proj", 4 * d_h, d_h, true) };
+        }
+        if (std.mem.eql(u8, agg_name, "pna_log")) {
+            return .{ .pna_log = .{
+                .norms = .{
+                    .ln_mean = try self.layerNormFrom(agg_v, &self.agg_used, "ln_mean", d_h),
+                    .ln_max = try self.layerNormFrom(agg_v, &self.agg_used, "ln_max", d_h),
+                    .ln_std = try self.layerNormFrom(agg_v, &self.agg_used, "ln_std", d_h),
+                },
+                .proj = try self.linearFrom(agg_v, &self.agg_used, "proj", 4 * d_h, d_h, true),
+            } };
+        }
+        if (std.mem.eql(u8, agg_name, "pna_dual")) {
+            return .{ .pna_dual = .{
+                .norms = .{
+                    .ln_mean = try self.layerNormFrom(agg_v, &self.agg_used, "ln_mean", d_h),
+                    .ln_max = try self.layerNormFrom(agg_v, &self.agg_used, "ln_max", d_h),
+                    .ln_std = try self.layerNormFrom(agg_v, &self.agg_used, "ln_std", d_h),
+                },
+                .proj = try self.linearFrom(agg_v, &self.agg_used, "proj", 5 * d_h, d_h, true),
+            } };
+        }
+        if (std.mem.eql(u8, agg_name, "pna_dual_smooth")) {
+            return .{ .pna_dual_smooth = .{
+                .norms = .{
+                    .ln_mean = try self.layerNormFrom(agg_v, &self.agg_used, "ln_mean", d_h),
+                    .ln_max = try self.layerNormFrom(agg_v, &self.agg_used, "ln_max", d_h),
+                    .ln_std = try self.layerNormFrom(agg_v, &self.agg_used, "ln_std", d_h),
+                },
+                .proj = try self.linearFrom(agg_v, &self.agg_used, "proj", 5 * d_h, d_h, true),
+            } };
+        }
+        if (std.mem.eql(u8, agg_name, "pna_dual_balanced")) {
+            return .{ .pna_dual_balanced = .{
+                .norms = .{
+                    .ln_mean = try self.layerNormFrom(agg_v, &self.agg_used, "ln_mean", d_h),
+                    .ln_max = try self.layerNormFrom(agg_v, &self.agg_used, "ln_max", d_h),
+                    .ln_std = try self.layerNormFrom(agg_v, &self.agg_used, "ln_std", d_h),
+                    .ln_sum = try self.layerNormFrom(agg_v, &self.agg_used, "ln_sum", d_h),
+                },
+                .proj = try self.linearFrom(agg_v, &self.agg_used, "proj", 5 * d_h, d_h, true),
+            } };
+        }
+        if (std.mem.eql(u8, agg_name, "gated_attn_sum")) {
+            if (d_h < 4 or d_h % 4 != 0) return self.invalid("gated_attn_sum requires d_h divisible by 4, got {d}", .{d_h});
+            const d_mid = d_h / 2;
+            return .{ .gated_attn_sum = .{
+                .gate_w1 = try self.linearFrom(agg_v, &self.agg_used, "attn_gate.0", d_h, d_mid, true),
+                .gate_w2 = try self.linearFrom(agg_v, &self.agg_used, "attn_gate.2", d_mid, 4, true),
+                .val_proj = try self.linearFrom(agg_v, &self.agg_used, "val_proj", d_h, d_h, true),
+                .proj = try self.linearFrom(agg_v, &self.agg_used, "proj", 2 * d_h, d_h, true),
+            } };
+        }
+        if (std.mem.eql(u8, agg_name, "gem_sum")) {
+            return .{ .gem_sum = .{
+                .p_logit = try self.tensorFrom(agg_v, &self.agg_used, "p_logit", &.{d_h}),
+                .proj = try self.linearFrom(agg_v, &self.agg_used, "proj", 2 * d_h, d_h, true),
+            } };
+        }
+        return self.unsupported("aggregation '{s}'", .{agg_name});
+    }
+
     fn build(self: *Loader, options: LoadOptions) LoadError!Model {
         const root = self.file.root;
         if (root.dictItems() == null) return self.invalid("the pickle is not a dict", .{});
-        if (root.get("args") != null and root.get("hyper_parameters") == null)
+        if (root.get("args") != null and root.get("hyper_parameters") == null and root.get("arch_spec") == null)
             return self.unsupported("chemprop v1 checkpoint (convert it with 'chemprop convert')", .{});
-        const hp = try self.dict(root, "the file", "hyper_parameters");
         self.state = try self.dict(root, "the file", "state_dict");
 
-        const mp = hp.get("message_passing") orelse return self.invalid("no 'message_passing' hyperparameters", .{});
-        if (mp.dictItems() == null) return self.invalid("'message_passing' hyperparameters are not a dict", .{});
-        const mp_cls = try self.class(mp, "message_passing");
-        const kind: MessagePassing = if (mp_cls.is("chemprop.nn.message_passing.base", "BondMessagePassing"))
-            .bond
-        else if (mp_cls.is("chemprop.nn.message_passing.base", "AtomMessagePassing"))
-            .atom
-        else
-            return self.unsupported("message passing class {s}.{s} (multicomponent and mol-atom-bond models are not supported)", .{ mp_cls.module, mp_cls.name });
-        if (hp.get("predictor") == null) return self.unsupported("model without a 'predictor' (mol-atom-bond models are not supported)", .{});
-
+        const a = self.arena.allocator();
         const limit = 1 << 20;
-        const d_v = try self.size(mp, "message_passing", "d_v", null, limit);
-        const d_e = try self.size(mp, "message_passing", "d_e", null, limit);
-        const d_h = try self.size(mp, "message_passing", "d_h", null, limit);
-        const depth = try self.size(mp, "message_passing", "depth", null, 1000);
+        const arch_spec_opt = root.get("arch_spec");
+        const hp_opt = root.get("hyper_parameters");
+        const is_legacy_chemeleon = if (arch_spec_opt == null and hp_opt != null)
+            (hp_opt.?.get("message_passing") == null and hp_opt.?.get("predictor") == null)
+        else
+            false;
+
+        var d_v: usize = undefined;
+        var d_e: usize = undefined;
+        var d_h: usize = undefined;
+        var depth: usize = undefined;
+        var bias: bool = false;
+        var undirected: bool = false;
+        var kind: MessagePassing = .bond;
+        var mp_type: MpType = .dmpnn;
+        var mp_pfx: []const u8 = "message_passing.";
+        var is_encoder_only: bool = false;
+        var mp_dict: Value = .none;
+        var act_val: ?Value = null;
+        var agg_name_opt: ?[]const u8 = null;
+
+        if (arch_spec_opt) |spec| {
+            if (spec.dictItems() == null) return self.invalid("'arch_spec' is not a dict", .{});
+            d_v = try self.size(spec, "arch_spec", "d_v", 72, limit);
+            d_e = try self.size(spec, "arch_spec", "d_e", 14, limit);
+            d_h = try self.size(spec, "arch_spec", "d_h", null, limit);
+            depth = try self.size(spec, "arch_spec", "depth", null, 1000);
+            const mp_str = try self.strOpt(spec, "arch_spec", "mp_type", "dmpnn");
+            if (std.mem.eql(u8, mp_str, "dmpnn")) {
+                mp_type = .dmpnn;
+            } else if (std.mem.eql(u8, mp_str, "jk_dmpnn")) {
+                mp_type = .jk_dmpnn;
+            } else if (std.mem.eql(u8, mp_str, "vn_dmpnn")) {
+                mp_type = .vn_dmpnn;
+            } else if (std.mem.eql(u8, mp_str, "modern_dmpnn")) {
+                mp_type = .modern_dmpnn;
+            } else if (std.mem.eql(u8, mp_str, "modern_novn")) {
+                mp_type = .modern_novn;
+            } else return self.unsupported("arch_spec.mp_type = '{s}'", .{mp_str});
+            agg_name_opt = try self.strOpt(spec, "arch_spec", "agg_type", "mean");
+            bias = try self.boolean(spec, "arch_spec", "bias", mp_type == .modern_dmpnn or mp_type == .modern_novn);
+            undirected = try self.boolean(spec, "arch_spec", "undirected", false);
+            act_val = spec.get("activation");
+
+            const has_full_hp = if (hp_opt) |hp| (hp.get("predictor") != null) else false;
+            if (has_full_hp) {
+                const hp = hp_opt.?;
+                if (hp.get("message_passing")) |m| {
+                    if (m.dictItems() != null) {
+                        mp_dict = m;
+                        bias = try self.boolean(m, "message_passing", "bias", bias);
+                        undirected = try self.boolean(m, "message_passing", "undirected", undirected);
+                        if (m.get("activation")) |av| act_val = av;
+                    }
+                }
+                mp_pfx = "message_passing.";
+                is_encoder_only = false;
+            } else {
+                mp_pfx = "";
+                is_encoder_only = true;
+            }
+        } else if (is_legacy_chemeleon) {
+            const mp = hp_opt.?;
+            if (mp.dictItems() == null) return self.invalid("'hyper_parameters' is not a dict", .{});
+            mp_dict = mp;
+            d_v = try self.size(mp, "hyper_parameters", "d_v", null, limit);
+            d_e = try self.size(mp, "hyper_parameters", "d_e", null, limit);
+            d_h = try self.size(mp, "hyper_parameters", "d_h", null, limit);
+            depth = try self.size(mp, "hyper_parameters", "depth", null, 1000);
+            bias = try self.boolean(mp, "hyper_parameters", "bias", false);
+            undirected = try self.boolean(mp, "hyper_parameters", "undirected", false);
+            const d_vd = try self.size(mp, "hyper_parameters", "d_vd", 0, limit);
+            if (d_vd != 0) return self.unsupported("extra atom descriptors (d_vd = {d})", .{d_vd});
+            if (!isIdentity(mp.get("V_d_transform"))) return self.unsupported("atom descriptor scaling (V_d_transform)", .{});
+            act_val = mp.get("activation");
+            mp_pfx = "";
+            is_encoder_only = true;
+            agg_name_opt = "mean";
+        } else {
+            const hp = try self.dict(root, "the file", "hyper_parameters");
+            const mp = hp.get("message_passing") orelse return self.invalid("no 'message_passing' hyperparameters", .{});
+            if (mp.dictItems() == null) return self.invalid("'message_passing' hyperparameters are not a dict", .{});
+            mp_dict = mp;
+            const mp_cls = try self.class(mp, "message_passing");
+            kind = if (mp_cls.is("chemprop.nn.message_passing.base", "BondMessagePassing"))
+                .bond
+            else if (mp_cls.is("chemprop.nn.message_passing.base", "AtomMessagePassing"))
+                .atom
+            else
+                return self.unsupported("message passing class {s}.{s} (multicomponent and mol-atom-bond models are not supported)", .{ mp_cls.module, mp_cls.name });
+            if (hp.get("predictor") == null) return self.unsupported("model without a 'predictor' (mol-atom-bond models are not supported)", .{});
+            d_v = try self.size(mp, "message_passing", "d_v", null, limit);
+            d_e = try self.size(mp, "message_passing", "d_e", null, limit);
+            d_h = try self.size(mp, "message_passing", "d_h", null, limit);
+            depth = try self.size(mp, "message_passing", "depth", null, 1000);
+            bias = try self.boolean(mp, "message_passing", "bias", false);
+            undirected = try self.boolean(mp, "message_passing", "undirected", false);
+            const d_vd = try self.size(mp, "message_passing", "d_vd", 0, limit);
+            if (d_vd != 0) return self.unsupported("extra atom descriptors (message_passing.d_vd = {d})", .{d_vd});
+            if (!isIdentity(mp.get("V_d_transform"))) return self.unsupported("atom descriptor scaling (V_d_transform)", .{});
+            act_val = mp.get("activation");
+        }
+
         if (depth == 0) return self.unsupported("message passing depth 0", .{});
-        const bias = try self.boolean(mp, "message_passing", "bias", false);
-        const undirected = try self.boolean(mp, "message_passing", "undirected", false);
-        const d_vd = try self.size(mp, "message_passing", "d_vd", 0, limit);
-        if (d_vd != 0) return self.unsupported("extra atom descriptors (message_passing.d_vd = {d})", .{d_vd});
-        if (!isIdentity(mp.get("V_d_transform"))) return self.unsupported("atom descriptor scaling (V_d_transform)", .{});
 
         // The atom featurizer: its width must be d_v, and the bonds' d_e.
         const mode = options.atom_mode orelse AtomMode.fromAtomDim(d_v) orelse
@@ -463,32 +729,92 @@ const Loader = struct {
         if (mode.bondDim() != d_e)
             return self.unsupported("bond feature width d_e = {d} (the {t} featurizer gives {d}); extra bond features are not supported", .{ d_e, mode, mode.bondDim() });
 
-        var model: Model = undefined;
-        model.atom_mode = mode;
-        model.message_passing = kind;
-        model.d_v = d_v;
-        model.d_e = d_e;
-        model.d_h = d_h;
-        model.depth = depth;
-        model.undirected = undirected;
-        model.tau = try self.activation(mp.get("activation"), "message_passing", "message_passing.tau.weight", d_h);
-        switch (kind) {
-            .bond => {
-                model.W_i = try self.linear("message_passing.W_i", d_v + d_e, d_h, bias);
-                model.W_h = try self.linear("message_passing.W_h", d_h, d_h, bias);
+        var model: Model = .{
+            .atom_mode = mode,
+            .message_passing = kind,
+            .mp_type = mp_type,
+            .is_encoder_only = is_encoder_only,
+            .d_v = d_v,
+            .d_e = d_e,
+            .d_h = d_h,
+            .depth = depth,
+            .undirected = undirected,
+            .tau = .relu,
+            .W_i = .{ .in_features = 0, .out_features = 0, .weight = &.{}, .bias = null },
+            .W_h = .{ .in_features = 0, .out_features = 0, .weight = &.{}, .bias = null },
+            .W_o = .{ .in_features = 0, .out_features = 0, .weight = &.{}, .bias = null },
+            .agg = .mean,
+            .ffn = &.{},
+            .ffn_act = .relu,
+            .predictor = .regression,
+            .n_tasks = 1,
+            .arena = undefined,
+        };
+        const tau_key = try std.fmt.allocPrint(a, "{s}tau.weight", .{mp_pfx});
+        model.tau = try self.activation(act_val, "message_passing", tau_key, d_h);
+
+        const wi_key = try std.fmt.allocPrint(a, "{s}W_i", .{mp_pfx});
+        const wh_key = try std.fmt.allocPrint(a, "{s}W_h", .{mp_pfx});
+        const wo_key = try std.fmt.allocPrint(a, "{s}W_o", .{mp_pfx});
+        const wd_key = try std.fmt.allocPrint(a, "{s}W_d.weight", .{mp_pfx});
+        if (self.has(wd_key)) return self.unsupported("extra atom descriptors ({s})", .{wd_key});
+
+        switch (mp_type) {
+            .dmpnn => {
+                switch (kind) {
+                    .bond => {
+                        model.W_i = try self.linear(wi_key, d_v + d_e, d_h, bias);
+                        model.W_h = try self.linear(wh_key, d_h, d_h, bias);
+                    },
+                    .atom => {
+                        model.W_i = try self.linear(wi_key, d_v, d_h, bias);
+                        model.W_h = try self.linear(wh_key, d_e + d_h, d_h, bias);
+                    },
+                }
+                model.W_o = try self.linear(wo_key, d_v + d_h, d_h, true);
             },
-            .atom => {
-                model.W_i = try self.linear("message_passing.W_i", d_v, d_h, bias);
-                model.W_h = try self.linear("message_passing.W_h", d_e + d_h, d_h, bias);
+            .jk_dmpnn => {
+                model.W_i = try self.linear(wi_key, d_v + d_e, d_h, bias);
+                model.W_h = try self.linear(wh_key, d_h, d_h, bias);
+                model.hop_logits = try self.tensorOf(try std.fmt.allocPrint(a, "{s}hop_logits", .{mp_pfx}), &.{ depth, d_h });
+                model.W_o = try self.linear(wo_key, d_v + 2 * d_h, d_h, true);
+            },
+            .vn_dmpnn => {
+                model.W_i = try self.linear(wi_key, d_v + d_e, d_h, bias);
+                model.W_h = try self.linear(wh_key, d_h, d_h, bias);
+                model.vn_init = try self.tensorVecOrRow(try std.fmt.allocPrint(a, "{s}vn_init", .{mp_pfx}), d_h);
+                model.vn_shared = try self.loadVnBlock(try std.fmt.allocPrint(a, "{s}vn_", .{mp_pfx}), d_h);
+                model.W_o = try self.linear(wo_key, d_v + 2 * d_h, d_h, true);
+            },
+            .modern_dmpnn, .modern_novn => {
+                const use_vn = mp_type == .modern_dmpnn;
+                model.W_i = try self.linear(wi_key, d_v + d_e, d_h, true);
+                const hops = depth - 1;
+                const m_hops = try a.alloc(ModernHop, hops);
+                if (use_vn) model.vn_init = try self.tensorVecOrRow(try std.fmt.allocPrint(a, "{s}vn_init", .{mp_pfx}), d_h);
+                for (m_hops, 0..) |*mh, s| {
+                    mh.* = .{
+                        .norm = try self.rmsNormFrom(self.state, &self.used, try std.fmt.allocPrint(a, "{s}norms.{d}", .{ mp_pfx, s }), d_h),
+                        .W_h = try self.linear(try std.fmt.allocPrint(a, "{s}W_hs.{d}", .{ mp_pfx, s }), d_h, d_h, true),
+                        .W_0 = try self.linear(try std.fmt.allocPrint(a, "{s}W_0s.{d}", .{ mp_pfx, s }), d_h, d_h, false),
+                        .vn = if (use_vn) .{
+                            .norm = try self.rmsNormFrom(self.state, &self.used, try std.fmt.allocPrint(a, "{s}vn_norms.{d}", .{ mp_pfx, s }), d_h),
+                            .mlp1 = try self.linear(try std.fmt.allocPrint(a, "{s}vn_mlps.{d}.0", .{ mp_pfx, s }), d_h, d_h, true),
+                            .mlp2 = try self.linear(try std.fmt.allocPrint(a, "{s}vn_mlps.{d}.2", .{ mp_pfx, s }), d_h, d_h, true),
+                            .to_edge = try self.linear(try std.fmt.allocPrint(a, "{s}vn_to_edges.{d}", .{ mp_pfx, s }), d_h, d_h, false),
+                        } else null,
+                    };
+                }
+                model.modern_hops = m_hops;
+                model.hop_logits = try self.tensorOf(try std.fmt.allocPrint(a, "{s}hop_logits", .{mp_pfx}), &.{ depth, d_h });
+                const wo_in = d_v + 2 * d_h + (if (use_vn) d_h else 0);
+                model.out_norm = try self.rmsNormFrom(self.state, &self.used, try std.fmt.allocPrint(a, "{s}out_norm", .{mp_pfx}), wo_in);
+                model.W_o = try self.linear(wo_key, wo_in, d_h, true);
             },
         }
-        model.W_o = try self.linear("message_passing.W_o", d_v + d_h, d_h, true);
-        if (self.has("message_passing.W_d.weight")) return self.unsupported("extra atom descriptors (message_passing.W_d)", .{});
 
         // Graph transform: identity, or a ScaleTransform of V and/or E.
-        model.V_scale = null;
-        model.E_scale = null;
-        const gt = mp.get("graph_transform");
+        const gt = if (mp_dict != .none) mp_dict.get("graph_transform") else null;
         if (!isIdentity(gt)) {
             const g = gt.?;
             const g_cls = objectClassName(g);
@@ -509,43 +835,74 @@ const Loader = struct {
         }
 
         // Aggregation.
-        const agg = try self.dict(hp, "hyper_parameters", "agg");
-        const agg_cls = try self.class(agg, "agg");
-        if (try self.int(agg, "agg", "dim", 0) != 0) return self.unsupported("aggregation over dim != 0", .{});
-        if (!std.mem.eql(u8, agg_cls.module, "chemprop.nn.agg")) return self.unsupported("aggregation {s}.{s}", .{ agg_cls.module, agg_cls.name });
-        if (std.mem.eql(u8, agg_cls.name, "MeanAggregation")) {
-            model.agg = .mean;
-        } else if (std.mem.eql(u8, agg_cls.name, "SumAggregation")) {
-            model.agg = .sum;
-        } else if (std.mem.eql(u8, agg_cls.name, "NormAggregation")) {
-            model.agg = .{ .norm = @floatCast(try self.float(agg, "agg", "norm", 100.0)) };
-        } else if (std.mem.eql(u8, agg_cls.name, "AttentiveAggregation")) {
-            const out = try self.size(agg, "agg", "output_size", null, limit);
-            if (out != d_h) return self.invalid("attentive aggregation output_size {d} != d_h {d}", .{ out, d_h });
-            model.agg = .{ .attentive = try self.linear("agg.W", d_h, 1, true) };
-        } else return self.unsupported("aggregation {s}", .{agg_cls.name});
-
-        // Batch normalization (eval: running statistics).
-        model.bn = null;
-        if (try self.boolean(hp, "hyper_parameters", "batch_norm", false)) {
-            const w = try self.tensorOf("bn.weight", &.{d_h});
-            const b = try self.tensorOf("bn.bias", &.{d_h});
-            const mean = try self.tensorOf("bn.running_mean", &.{d_h});
-            const variance = try self.tensorOf("bn.running_var", &.{d_h});
-            if (self.has("bn.num_batches_tracked")) try self.markUsed("bn.num_batches_tracked");
-            const eps: f32 = 1e-5;
-            for (w, b, mean, variance) |*a, *bb, m, v| {
-                const invstd = 1 / @sqrt(v + eps);
-                a.* = invstd * a.*;
-                bb.* = bb.* - m * a.*;
+        if (agg_name_opt) |agg_name| {
+            if (std.mem.eql(u8, agg_name, "mean")) {
+                model.agg = .mean;
+            } else if (std.mem.eql(u8, agg_name, "sum")) {
+                model.agg = .sum;
+            } else if (std.mem.eql(u8, agg_name, "norm")) {
+                var norm_v: f64 = 100.0;
+                if (!is_encoder_only) {
+                    if (hp_opt.?.get("agg")) |av| if (av.dictItems() != null) {
+                        norm_v = try self.float(av, "agg", "norm", 100.0);
+                    };
+                }
+                model.agg = .{ .norm = @floatCast(norm_v) };
+            } else {
+                const agg_v = try self.dict(root, "the file", "agg_state_dict");
+                model.agg = try self.loadLearnedAgg(agg_v, agg_name, d_h);
+                for (agg_v.dictItems().?) |item| {
+                    const key = switch (item.key) {
+                        .string => |s| s,
+                        else => return self.invalid("an agg_state_dict key is not a string", .{}),
+                    };
+                    if (!self.agg_used.contains(key))
+                        return self.unsupported("agg_state_dict entry '{s}' belongs to nothing zprop implements", .{key});
+                }
             }
-            model.bn = .{ .alpha = w, .beta = b };
-        } else if (self.has("bn.weight")) return self.invalid("batch_norm is off but the state dict has bn.*", .{});
+        } else {
+            const hp = hp_opt.?;
+            const agg = try self.dict(hp, "hyper_parameters", "agg");
+            const agg_cls = try self.class(agg, "agg");
+            if (try self.int(agg, "agg", "dim", 0) != 0) return self.unsupported("aggregation over dim != 0", .{});
+            if (!std.mem.eql(u8, agg_cls.module, "chemprop.nn.agg")) return self.unsupported("aggregation {s}.{s}", .{ agg_cls.module, agg_cls.name });
+            if (std.mem.eql(u8, agg_cls.name, "MeanAggregation")) {
+                model.agg = .mean;
+            } else if (std.mem.eql(u8, agg_cls.name, "SumAggregation")) {
+                model.agg = .sum;
+            } else if (std.mem.eql(u8, agg_cls.name, "NormAggregation")) {
+                model.agg = .{ .norm = @floatCast(try self.float(agg, "agg", "norm", 100.0)) };
+            } else if (std.mem.eql(u8, agg_cls.name, "AttentiveAggregation")) {
+                const out = try self.size(agg, "agg", "output_size", null, limit);
+                if (out != d_h) return self.invalid("attentive aggregation output_size {d} != d_h {d}", .{ out, d_h });
+                model.agg = .{ .attentive = try self.linear("agg.W", d_h, 1, true) };
+            } else return self.unsupported("aggregation {s}", .{agg_cls.name});
+        }
 
-        if (!isIdentity(hp.get("X_d_transform")) or self.has("X_d_transform.mean"))
-            return self.unsupported("extra molecule descriptors (X_d_transform)", .{});
+        if (!is_encoder_only) {
+            const hp = hp_opt.?;
+            if (try self.boolean(hp, "hyper_parameters", "batch_norm", false)) {
+                const w = try self.tensorOf("bn.weight", &.{d_h});
+                const b = try self.tensorOf("bn.bias", &.{d_h});
+                const mean = try self.tensorOf("bn.running_mean", &.{d_h});
+                const variance = try self.tensorOf("bn.running_var", &.{d_h});
+                if (self.has("bn.num_batches_tracked")) try self.markUsed("bn.num_batches_tracked");
+                const eps: f32 = 1e-5;
+                for (w, b, mean, variance) |*al, *bb, m, v| {
+                    const invstd = 1 / @sqrt(v + eps);
+                    al.* = invstd * al.*;
+                    bb.* = bb.* - m * al.*;
+                }
+                model.bn = .{ .alpha = w, .beta = b };
+            } else if (self.has("bn.weight")) return self.invalid("batch_norm is off but the state dict has bn.*", .{});
 
-        try self.buildPredictor(hp, &model, limit);
+            if (!isIdentity(hp.get("X_d_transform")) or self.has("X_d_transform.mean"))
+                return self.unsupported("extra molecule descriptors (X_d_transform)", .{});
+
+            try self.buildPredictor(hp, &model, limit);
+        } else {
+            if (self.has("bn.weight")) return self.invalid("encoder-only checkpoint has bn.* weights", .{});
+        }
 
         // Every tensor must have been used, except the training-only ones.
         for (self.state.dictItems().?) |item| {
@@ -554,8 +911,10 @@ const Loader = struct {
                 else => return self.invalid("a state dict key is not a string", .{}),
             };
             if (self.used.contains(key)) continue;
-            if (std.mem.startsWith(u8, key, "metrics.") or std.mem.startsWith(u8, key, "predictor.criterion.")) continue;
-            if (std.mem.startsWith(u8, key, "predictor.output_transform.") and !model.predictor.unscales()) continue;
+            if (!is_encoder_only) {
+                if (std.mem.startsWith(u8, key, "metrics.") or std.mem.startsWith(u8, key, "predictor.criterion.")) continue;
+                if (std.mem.startsWith(u8, key, "predictor.output_transform.") and !model.predictor.unscales()) continue;
+            }
             return self.unsupported("state dict entry '{s}' belongs to nothing zprop implements", .{key});
         }
 
@@ -679,13 +1038,41 @@ pub const Workspace = struct {
     z: Buffer = .{},
     f1: Buffer = .{},
     f2: Buffer = .{},
+    hop_atoms: std.ArrayList(Buffer) = .empty,
+    hop_w: Buffer = .{},
+    m_jk: Buffer = .{},
+    vn_g: Buffer = .{},
+    vn_in: Buffer = .{},
+    vn_normed: Buffer = .{},
+    vn_mlp1: Buffer = .{},
+    vn_mlp2: Buffer = .{},
+    vn_bc: Buffer = .{},
+    out_normed: Buffer = .{},
+    agg_feat: Buffer = .{},
+    agg_a: Buffer = .{},
+    agg_b: Buffer = .{},
+    agg_c: Buffer = .{},
+    agg_d: Buffer = .{},
+    agg_e: Buffer = .{},
     counts: std.ArrayList(f32) = .empty,
     gemm: ?gemm_mod.Workspace(f32) = null,
 
     pub fn deinit(self: *Workspace, gpa: Allocator) void {
-        inline for (.{ "x", "h0", "h", "tmp", "m_atoms", "m", "vm", "hv", "z", "f1", "f2" }) |f| @field(self, f).deinit(gpa);
+        inline for (.{
+            "x",          "h0",       "h",        "tmp",      "m_atoms",  "m",         "vm",       "hv",
+            "z",          "f1",       "f2",       "hop_w",    "m_jk",     "vn_g",      "vn_in",    "vn_normed",
+            "vn_mlp1",    "vn_mlp2",  "vn_bc",    "out_normed", "agg_feat", "agg_a",     "agg_b",    "agg_c",
+            "agg_d",      "agg_e",
+        }) |f| @field(self, f).deinit(gpa);
+        for (self.hop_atoms.items) |*b| b.deinit(gpa);
+        self.hop_atoms.deinit(gpa);
         self.counts.deinit(gpa);
         if (self.gemm) |*g| g.deinit();
+    }
+
+    fn hopAt(self: *Workspace, gpa: Allocator, t: usize, rows: usize, cols: usize) Allocator.Error!Matrix {
+        while (self.hop_atoms.items.len <= t) try self.hop_atoms.append(gpa, .{});
+        return self.hop_atoms.items[t].matrix(gpa, rows, cols);
     }
 
     fn products(self: *Workspace, gpa: Allocator) Allocator.Error!*gemm_mod.Workspace(f32) {
@@ -712,12 +1099,52 @@ fn scatterSum(out: Matrix, h: Matrix, index: []const u32) void {
     }
 }
 
+fn atomMeansByMol(out: Matrix, mv: Matrix, batch: []const u32, counts: []const f32) void {
+    scatterSum(out, mv, batch);
+    for (0..out.rows) |m| {
+        const c = counts[m];
+        if (c > 0) for (out.row(m)) |*o| {
+            o.* /= c;
+        };
+    }
+}
+
+fn stepVn(
+    vn: VnBlock,
+    tau: Activation,
+    gws: *gemm_mod.Workspace(f32),
+    g: Matrix,
+    mv: Matrix,
+    ws: *Workspace,
+    gpa: Allocator,
+    batch: []const u32,
+    counts: []const f32,
+) Allocator.Error!Matrix {
+    const n_mols = g.rows;
+    const d_h = g.cols;
+    const vin = try ws.vn_in.matrix(gpa, n_mols, d_h);
+    atomMeansByMol(vin, mv, batch, counts);
+    for (vin.data, g.data) |*o, gv| o.* += gv;
+    const vnorm = try ws.vn_normed.matrix(gpa, n_mols, d_h);
+    vn.norm.apply(vnorm, vin);
+    const m1 = try ws.vn_mlp1.matrix(gpa, n_mols, d_h);
+    try vn.mlp1.forward(gws, m1, vnorm);
+    tau.apply(m1);
+    const m2 = try ws.vn_mlp2.matrix(gpa, n_mols, d_h);
+    try vn.mlp2.forward(gws, m2, m1);
+    for (g.data, m2.data) |*o, dv| o.* += dv;
+    const bc = try ws.vn_bc.matrix(gpa, n_mols, d_h);
+    try vn.to_edge.forward(gws, bc, g);
+    return bc;
+}
+
 /// The learned representation of every molecule of `g` after aggregation
 /// and batch normalization (`MPNN.fingerprint`): a `n_mols x d_h` view
 /// into the workspace.
 pub fn fingerprint(model: *const Model, gpa: Allocator, ws: *Workspace, g: *BatchGraph) Allocator.Error!Matrix {
     const n_atoms = g.numAtoms();
     const n_edges = g.numEdges();
+    const n = g.n_mols;
     const d_v = model.d_v;
     const d_e = model.d_e;
     const d_h = model.d_h;
@@ -728,6 +1155,12 @@ pub fn fingerprint(model: *const Model, gpa: Allocator, ws: *Workspace, g: *Batc
     const src = g.src.items;
     const dst = g.dst.items;
     const rev = g.rev.items;
+    const batch = g.batch.items;
+
+    ws.counts.clearRetainingCapacity();
+    try ws.counts.appendNTimes(gpa, 0, n);
+    for (batch) |b| ws.counts.items[b] += 1;
+    const counts = ws.counts.items;
 
     // H_0 = W_i(V[src] || E) (bond) or W_i(V[src]) (atom).
     const in_cols = model.W_i.in_features;
@@ -745,58 +1178,181 @@ pub fn fingerprint(model: *const Model, gpa: Allocator, ws: *Workspace, g: *Batc
     model.tau.apply(h);
 
     const tmp = try ws.tmp.matrix(gpa, n_edges, d_h);
-    for (1..model.depth) |_| {
-        if (model.undirected) {
-            for (0..n_edges) |e| {
-                for (tmp.row(e), h.constRow(e), h.constRow(rev[e])) |*t, a, b| t.* = (a + b) / 2;
+    const hv = try ws.hv.matrix(gpa, n_atoms, d_h);
+
+    switch (model.mp_type) {
+        .dmpnn => {
+            for (1..model.depth) |_| {
+                if (model.undirected) {
+                    for (0..n_edges) |e| {
+                        for (tmp.row(e), h.constRow(e), h.constRow(rev[e])) |*t, a, b| t.* = (a + b) / 2;
+                    }
+                    @memcpy(h.data, tmp.data);
+                }
+                switch (model.message_passing) {
+                    .bond => {
+                        const ma = try ws.m_atoms.matrix(gpa, n_atoms, d_h);
+                        scatterSum(ma, h, dst);
+                        const m = try ws.m.matrix(gpa, n_edges, d_h);
+                        for (0..n_edges) |e| {
+                            for (m.row(e), ma.constRow(src[e]), h.constRow(rev[e])) |*o, a, b| o.* = a - b;
+                        }
+                        try model.W_h.forward(gws, tmp, m);
+                    },
+                    .atom => {
+                        const w = d_h + d_e;
+                        const hc = try ws.vm.matrix(gpa, n_edges, w);
+                        for (0..n_edges) |e| {
+                            @memcpy(hc.row(e)[0..d_h], h.constRow(e));
+                            @memcpy(hc.row(e)[d_h..], E.constRow(e));
+                        }
+                        const ma = try ws.m_atoms.matrix(gpa, n_atoms, w);
+                        scatterSum(ma, hc, dst);
+                        const m = try ws.m.matrix(gpa, n_edges, w);
+                        for (0..n_edges) |e| @memcpy(m.row(e), ma.constRow(src[e]));
+                        try model.W_h.forward(gws, tmp, m);
+                    },
+                }
+                for (h.data, h0.data, tmp.data) |*o, a, b| o.* = a + b;
+                model.tau.apply(h);
             }
-            @memcpy(h.data, tmp.data);
-        }
-        switch (model.message_passing) {
-            .bond => {
-                // M = (sum of H into each atom)[src] - H[rev]
-                const ma = try ws.m_atoms.matrix(gpa, n_atoms, d_h);
-                scatterSum(ma, h, dst);
-                const m = try ws.m.matrix(gpa, n_edges, d_h);
+            const mv = try ws.m_atoms.matrix(gpa, n_atoms, d_h);
+            scatterSum(mv, h, dst);
+            const vm = try ws.vm.matrix(gpa, n_atoms, d_v + d_h);
+            for (0..n_atoms) |i| {
+                @memcpy(vm.row(i)[0..d_v], V.constRow(i));
+                @memcpy(vm.row(i)[d_v..], mv.constRow(i));
+            }
+            try model.W_o.forward(gws, hv, vm);
+            model.tau.apply(hv);
+        },
+        .jk_dmpnn => {
+            const hat0 = try ws.hopAt(gpa, 0, n_atoms, d_h);
+            scatterSum(hat0, h, dst);
+            const m = try ws.m.matrix(gpa, n_edges, d_h);
+            for (1..model.depth) |t| {
+                const ma = try ws.hopAt(gpa, t - 1, n_atoms, d_h);
                 for (0..n_edges) |e| {
                     for (m.row(e), ma.constRow(src[e]), h.constRow(rev[e])) |*o, a, b| o.* = a - b;
                 }
                 try model.W_h.forward(gws, tmp, m);
-            },
-            .atom => {
-                // M = (sum of (H || E) into each atom)[src]
-                const w = d_h + d_e;
-                const hc = try ws.vm.matrix(gpa, n_edges, w);
-                for (0..n_edges) |e| {
-                    @memcpy(hc.row(e)[0..d_h], h.constRow(e));
-                    @memcpy(hc.row(e)[d_h..], E.constRow(e));
+                for (h.data, h0.data, tmp.data) |*o, a, b| o.* = a + b;
+                model.tau.apply(h);
+                const hat = try ws.hopAt(gpa, t, n_atoms, d_h);
+                scatterSum(hat, h, dst);
+            }
+            const hop_w = try ws.hop_w.matrix(gpa, model.depth, d_h);
+            arch_ops.hopSoftmaxFwd(f32, model.hop_logits.?, hop_w.data, model.depth, d_h);
+            const m_jk = try ws.m_jk.matrix(gpa, n_atoms, d_h);
+            @memset(m_jk.data, 0);
+            for (0..model.depth) |t| {
+                const hat = try ws.hopAt(gpa, t, n_atoms, d_h);
+                const hw = hop_w.constRow(t);
+                for (0..n_atoms) |i| {
+                    for (m_jk.row(i), hat.constRow(i), hw) |*o, v, wt| o.* += v * wt;
                 }
-                const ma = try ws.m_atoms.matrix(gpa, n_atoms, w);
-                scatterSum(ma, hc, dst);
-                const m = try ws.m.matrix(gpa, n_edges, w);
-                for (0..n_edges) |e| @memcpy(m.row(e), ma.constRow(src[e]));
+            }
+            const h0a = try ws.hopAt(gpa, 0, n_atoms, d_h);
+            const vm = try ws.vm.matrix(gpa, n_atoms, d_v + 2 * d_h);
+            for (0..n_atoms) |i| {
+                const r = vm.row(i);
+                @memcpy(r[0..d_v], V.constRow(i));
+                @memcpy(r[d_v .. d_v + d_h], h0a.constRow(i));
+                @memcpy(r[d_v + d_h ..], m_jk.constRow(i));
+            }
+            try model.W_o.forward(gws, hv, vm);
+        },
+        .vn_dmpnn => {
+            const g_vn = try ws.vn_g.matrix(gpa, n, d_h);
+            for (0..n) |i| @memcpy(g_vn.row(i), model.vn_init.?);
+            const ma = try ws.m_atoms.matrix(gpa, n_atoms, d_h);
+            const m = try ws.m.matrix(gpa, n_edges, d_h);
+            for (1..model.depth) |_| {
+                scatterSum(ma, h, dst);
+                const bc = try stepVn(model.vn_shared.?, model.tau, gws, g_vn, ma, ws, gpa, batch, counts);
+                for (0..n_edges) |e| {
+                    for (m.row(e), ma.constRow(src[e]), h.constRow(rev[e])) |*o, a, b| o.* = a - b;
+                }
                 try model.W_h.forward(gws, tmp, m);
-            },
-        }
-        for (h.data, h0.data, tmp.data) |*o, a, b| o.* = a + b;
-        model.tau.apply(h);
+                for (0..n_edges) |e| {
+                    const eb = batch[src[e]];
+                    for (h.row(e), h0.constRow(e), tmp.constRow(e), bc.constRow(eb)) |*o, u, v, bv| o.* = u + v + bv;
+                }
+                model.tau.apply(h);
+            }
+            scatterSum(ma, h, dst);
+            const vm = try ws.vm.matrix(gpa, n_atoms, d_v + 2 * d_h);
+            for (0..n_atoms) |i| {
+                const r = vm.row(i);
+                @memcpy(r[0..d_v], V.constRow(i));
+                @memcpy(r[d_v .. d_v + d_h], ma.constRow(i));
+                @memcpy(r[d_v + d_h ..], g_vn.constRow(batch[i]));
+            }
+            try model.W_o.forward(gws, hv, vm);
+        },
+        .modern_dmpnn, .modern_novn => {
+            const use_vn = model.mp_type == .modern_dmpnn;
+            const hat0 = try ws.hopAt(gpa, 0, n_atoms, d_h);
+            scatterSum(hat0, h, dst);
+            var g_vn: Matrix = undefined;
+            if (use_vn) {
+                g_vn = try ws.vn_g.matrix(gpa, n, d_h);
+                for (0..n) |i| @memcpy(g_vn.row(i), model.vn_init.?);
+            }
+            const me = try ws.m.matrix(gpa, n_edges, d_h);
+            const m_buf = try ws.hopAt(gpa, model.depth, n_edges, d_h);
+            const w0_buf = try ws.f1.matrix(gpa, n_edges, d_h);
+            for (model.modern_hops, 0..) |mh, step| {
+                const mv = try ws.hopAt(gpa, step, n_atoms, d_h);
+                for (0..n_edges) |e| {
+                    for (me.row(e), mv.constRow(src[e]), h.constRow(rev[e])) |*o, a, b| o.* = a - b;
+                }
+                mh.norm.apply(m_buf, me);
+                model.tau.apply(m_buf);
+                try mh.W_h.forward(gws, tmp, m_buf);
+                try mh.W_0.forward(gws, w0_buf, h0);
+                for (tmp.data, w0_buf.data) |*o, wv| o.* += wv;
+                if (mh.vn) |vn_b| {
+                    const bc = try stepVn(vn_b, model.tau, gws, g_vn, mv, ws, gpa, batch, counts);
+                    for (0..n_edges) |e| {
+                        const eb = batch[src[e]];
+                        for (tmp.row(e), bc.constRow(eb)) |*o, bv| o.* += bv;
+                    }
+                }
+                model.tau.apply(tmp);
+                for (h.data, tmp.data) |*o, uv| o.* += uv;
+                const hat = try ws.hopAt(gpa, step + 1, n_atoms, d_h);
+                scatterSum(hat, h, dst);
+            }
+            const hop_w = try ws.hop_w.matrix(gpa, model.depth, d_h);
+            arch_ops.hopSoftmaxFwd(f32, model.hop_logits.?, hop_w.data, model.depth, d_h);
+            const m_jk = try ws.m_jk.matrix(gpa, n_atoms, d_h);
+            @memset(m_jk.data, 0);
+            for (0..model.depth) |t| {
+                const hat = try ws.hopAt(gpa, t, n_atoms, d_h);
+                const hw = hop_w.constRow(t);
+                for (0..n_atoms) |i| {
+                    for (m_jk.row(i), hat.constRow(i), hw) |*o, v, wt| o.* += v * wt;
+                }
+            }
+            const h0a = try ws.hopAt(gpa, 0, n_atoms, d_h);
+            const wo_in = d_v + 2 * d_h + (if (use_vn) d_h else 0);
+            const vm = try ws.vm.matrix(gpa, n_atoms, wo_in);
+            for (0..n_atoms) |i| {
+                const r = vm.row(i);
+                @memcpy(r[0..d_v], V.constRow(i));
+                @memcpy(r[d_v .. d_v + d_h], h0a.constRow(i));
+                @memcpy(r[d_v + d_h .. d_v + 2 * d_h], m_jk.constRow(i));
+                if (use_vn) @memcpy(r[d_v + 2 * d_h ..], g_vn.constRow(batch[i]));
+            }
+            const onorm = try ws.out_normed.matrix(gpa, n_atoms, wo_in);
+            model.out_norm.?.apply(onorm, vm);
+            try model.W_o.forward(gws, hv, onorm);
+        },
     }
-    // Readout: M_v = sum of H into each atom; H_v = tau(W_o(V || M_v)).
-    const mv = try ws.m_atoms.matrix(gpa, n_atoms, d_h);
-    scatterSum(mv, h, dst);
-    const vm = try ws.vm.matrix(gpa, n_atoms, d_v + d_h);
-    for (0..n_atoms) |i| {
-        @memcpy(vm.row(i)[0..d_v], V.constRow(i));
-        @memcpy(vm.row(i)[d_v..], mv.constRow(i));
-    }
-    const hv = try ws.hv.matrix(gpa, n_atoms, d_h);
-    try model.W_o.forward(gws, hv, vm);
-    model.tau.apply(hv);
 
     // Aggregation over the atoms of each molecule.
-    const n = g.n_mols;
     const z = try ws.z.matrix(gpa, n, d_h);
-    const batch = g.batch.items;
     switch (model.agg) {
         .sum, .norm, .mean => {
             scatterSum(z, hv, batch);
@@ -805,11 +1361,8 @@ pub fn fingerprint(model: *const Model, gpa: Allocator, ws: *Workspace, g: *Batc
                     v.* /= c;
                 },
                 .mean => {
-                    ws.counts.clearRetainingCapacity();
-                    try ws.counts.appendNTimes(gpa, 0, n);
-                    for (batch) |b| ws.counts.items[b] += 1;
                     for (0..n) |i| {
-                        const c = ws.counts.items[i];
+                        const c = counts[i];
                         if (c > 0) for (z.row(i)) |*v| {
                             v.* /= c;
                         };
@@ -830,6 +1383,230 @@ pub fn fingerprint(model: *const Model, gpa: Allocator, ws: *Workspace, g: *Batc
                 const alpha = l / ws.counts.items[b];
                 for (z.row(b), hv.constRow(i)) |*o, v| o.* += alpha * v;
             }
+        },
+        .mean_sum => |*proj| {
+            const s_m = try ws.agg_a.matrix(gpa, n, d_h);
+            scatterSum(s_m, hv, batch);
+            const feat = try ws.agg_feat.matrix(gpa, n, 2 * d_h);
+            for (0..n) |i| {
+                const c: f64 = @floatCast(@max(counts[i], 1));
+                const dst_r = feat.row(i);
+                const sr = s_m.constRow(i);
+                for (dst_r[0..d_h], dst_r[d_h .. 2 * d_h], sr) |*om, *os, sv| {
+                    om.* = @floatCast(@as(f64, @floatCast(sv)) / c);
+                    os.* = sv / 20.0;
+                }
+            }
+            try proj.forward(gws, z, feat);
+        },
+        .pna_sum => |*proj| {
+            const s_m = try ws.agg_a.matrix(gpa, n, d_h);
+            scatterSum(s_m, hv, batch);
+            const mx_m = try ws.agg_b.matrix(gpa, n, d_h);
+            const sd_m = try ws.agg_c.matrix(gpa, n, d_h);
+            @memset(mx_m.data, -std.math.inf(f32));
+            for (0..n_atoms) |i| {
+                const mxr = mx_m.row(batch[i]);
+                for (mxr, hv.constRow(i)) |*o, v| {
+                    if (v > o.*) o.* = v;
+                }
+            }
+            for (0..n) |i| {
+                if (counts[i] == 0) @memset(mx_m.row(i), 0);
+            }
+            @memset(sd_m.data, 0);
+            for (0..n_atoms) |i| {
+                const m = batch[i];
+                const c: f64 = @floatCast(@max(counts[m], 1));
+                const sr = s_m.constRow(m);
+                const sdr = sd_m.row(m);
+                for (sdr, hv.constRow(i), sr) |*o, v, sv| {
+                    const diff = @as(f64, @floatCast(v)) - @as(f64, @floatCast(sv)) / c;
+                    o.* += @floatCast(diff * diff);
+                }
+            }
+            const feat = try ws.agg_feat.matrix(gpa, n, 4 * d_h);
+            for (0..n) |i| {
+                const c: f64 = @floatCast(@max(counts[i], 1));
+                const dst_r = feat.row(i);
+                const sr = s_m.constRow(i);
+                const mxr = mx_m.constRow(i);
+                const sdr = sd_m.constRow(i);
+                for (0..d_h) |j| {
+                    dst_r[j] = @floatCast(@as(f64, @floatCast(sr[j])) / c);
+                    dst_r[d_h + j] = sr[j] / 20.0;
+                    dst_r[2 * d_h + j] = mxr[j];
+                    dst_r[3 * d_h + j] = @floatCast(@sqrt(@max(@as(f64, @floatCast(sdr[j])) / c, 0.0) + 1e-5));
+                }
+            }
+            try proj.forward(gws, z, feat);
+        },
+        .pna_log, .pna_dual, .pna_dual_smooth, .pna_dual_balanced => |*pr| {
+            const mult: usize = if (model.agg == .pna_log) 4 else 5;
+            const s_m = try ws.agg_a.matrix(gpa, n, d_h);
+            scatterSum(s_m, hv, batch);
+            const mean_m = try ws.agg_b.matrix(gpa, n, d_h);
+            const mx_m = try ws.agg_c.matrix(gpa, n, d_h);
+            const sd_m = try ws.agg_d.matrix(gpa, n, d_h);
+            @memset(mx_m.data, -std.math.inf(f32));
+            for (0..n_atoms) |i| {
+                const mxr = mx_m.row(batch[i]);
+                for (mxr, hv.constRow(i)) |*o, v| {
+                    if (v > o.*) o.* = v;
+                }
+            }
+            for (0..n) |i| {
+                const c: f64 = @floatCast(@max(counts[i], 1));
+                if (counts[i] == 0) @memset(mx_m.row(i), 0);
+                for (mean_m.row(i), s_m.constRow(i)) |*o, sv| o.* = @floatCast(@as(f64, @floatCast(sv)) / c);
+            }
+            @memset(sd_m.data, 0);
+            for (0..n_atoms) |i| {
+                const m = batch[i];
+                const mr = mean_m.constRow(m);
+                for (sd_m.row(m), hv.constRow(i), mr) |*o, v, mv| {
+                    const diff = @as(f64, @floatCast(v)) - @as(f64, @floatCast(mv));
+                    o.* += @floatCast(diff * diff);
+                }
+            }
+            for (0..n) |i| {
+                const c: f64 = @floatCast(@max(counts[i], 1));
+                for (sd_m.row(i)) |*o| o.* = @floatCast(@sqrt(@max(@as(f64, @floatCast(o.*)) / c, 0.0) + 1e-5));
+            }
+            const norms = pr.norms.?;
+            const mn = try ws.agg_e.matrix(gpa, n, d_h);
+            norms.ln_mean.apply(mn, mean_m);
+            const mxn = try ws.vn_normed.matrix(gpa, n, d_h);
+            norms.ln_max.apply(mxn, mx_m);
+            const sdn = try ws.vn_mlp1.matrix(gpa, n, d_h);
+            norms.ln_std.apply(sdn, sd_m);
+            var lns_n: Matrix = undefined;
+            if (model.agg == .pna_dual_balanced) {
+                const lsin = try ws.vn_mlp2.matrix(gpa, n, d_h);
+                for (lsin.data, s_m.data) |*o, sv| o.* = arch_ops.asinh(f32, sv / 40.0);
+                lns_n = try ws.vn_in.matrix(gpa, n, d_h);
+                norms.ln_sum.?.apply(lns_n, lsin);
+            }
+            const feat = try ws.agg_feat.matrix(gpa, n, mult * d_h);
+            const inv_log26: f64 = 1.0 / @log(26.0);
+            const inv_asinh1: f64 = 1.0 / std.math.asinh(@as(f64, 1.0));
+            for (0..n) |i| {
+                const c: f64 = @floatCast(@max(counts[i], 1));
+                const log_scale = std.math.log1p(c) * inv_log26;
+                const dst_r = feat.row(i);
+                const mnr = mn.constRow(i);
+                @memcpy(dst_r[0..d_h], mnr);
+                for (dst_r[d_h .. 2 * d_h], mnr) |*o, mv| o.* = @floatCast(@as(f64, @floatCast(mv)) * log_scale);
+                switch (model.agg) {
+                    .pna_log => {
+                        @memcpy(dst_r[2 * d_h .. 3 * d_h], mxn.constRow(i));
+                        @memcpy(dst_r[3 * d_h .. 4 * d_h], sdn.constRow(i));
+                    },
+                    .pna_dual => {
+                        for (dst_r[2 * d_h .. 3 * d_h], s_m.constRow(i)) |*o, sv| o.* = sv / 20.0;
+                        @memcpy(dst_r[3 * d_h .. 4 * d_h], mxn.constRow(i));
+                        @memcpy(dst_r[4 * d_h .. 5 * d_h], sdn.constRow(i));
+                    },
+                    .pna_dual_smooth => {
+                        for (dst_r[2 * d_h .. 3 * d_h], s_m.constRow(i)) |*o, sv| o.* = 2.0 * arch_ops.asinh(f32, sv / 40.0);
+                        @memcpy(dst_r[3 * d_h .. 4 * d_h], mxn.constRow(i));
+                        @memcpy(dst_r[4 * d_h .. 5 * d_h], sdn.constRow(i));
+                    },
+                    .pna_dual_balanced => {
+                        const asinh_scale = std.math.asinh(c / 25.0) * inv_asinh1;
+                        for (dst_r[2 * d_h .. 3 * d_h], lns_n.constRow(i)) |*o, lv| {
+                            o.* = @floatCast(0.5 * @as(f64, @floatCast(lv)) * asinh_scale);
+                        }
+                        @memcpy(dst_r[3 * d_h .. 4 * d_h], mxn.constRow(i));
+                        @memcpy(dst_r[4 * d_h .. 5 * d_h], sdn.constRow(i));
+                    },
+                    else => unreachable,
+                }
+            }
+            try pr.proj.forward(gws, z, feat);
+        },
+        .gated_attn_sum => |*ga| {
+            const d_mid = d_h / 2;
+            const head_dim = d_h / 4;
+            const g1 = try ws.agg_a.matrix(gpa, n_atoms, d_mid);
+            try ga.gate_w1.forward(gws, g1, hv);
+            for (g1.data) |*v| v.* = arch_ops.silu(f32, v.*);
+            const scores = try ws.agg_b.matrix(gpa, n_atoms, 4);
+            try ga.gate_w2.forward(gws, scores, g1);
+            const val = try ws.agg_c.matrix(gpa, n_atoms, d_h);
+            try ga.val_proj.forward(gws, val, hv);
+
+            const smax = try ws.agg_d.matrix(gpa, n, 4);
+            const sexp = try ws.agg_e.matrix(gpa, n, 4);
+            @memset(smax.data, -std.math.inf(f32));
+            @memset(sexp.data, 0);
+            for (0..n_atoms) |i| {
+                const mxr = smax.row(batch[i]);
+                for (mxr, scores.constRow(i)) |*o, s| {
+                    if (s > o.*) o.* = s;
+                }
+            }
+            for (0..n_atoms) |i| {
+                const m = batch[i];
+                const mxr = smax.constRow(m);
+                const sr = sexp.row(m);
+                for (0..4) |hd| {
+                    const diff = std.math.clamp(@as(f64, @floatCast(scores.constRow(i)[hd])) - @as(f64, @floatCast(mxr[hd])), -20.0, 20.0);
+                    sr[hd] += @floatCast(@exp(diff));
+                }
+            }
+            const feat = try ws.agg_feat.matrix(gpa, n, 2 * d_h);
+            @memset(feat.data, 0);
+            for (0..n_atoms) |i| {
+                const m = batch[i];
+                const mxr = smax.constRow(m);
+                const ser = sexp.constRow(m);
+                const dst_r = feat.row(m);
+                const hr = hv.constRow(i);
+                const vr = val.constRow(i);
+                for (0..4) |hd| {
+                    const diff = std.math.clamp(@as(f64, @floatCast(scores.constRow(i)[hd])) - @as(f64, @floatCast(mxr[hd])), -20.0, 20.0);
+                    const wt = @exp(diff) / @max(@as(f64, @floatCast(ser[hd])), 1e-8);
+                    for (dst_r[hd * head_dim ..][0..head_dim], vr[hd * head_dim ..][0..head_dim]) |*o, vv| {
+                        o.* += @floatCast(@as(f64, @floatCast(vv)) * wt);
+                    }
+                }
+                for (dst_r[d_h .. 2 * d_h], hr) |*o, v| o.* += v / 20.0;
+            }
+            try ga.proj.forward(gws, z, feat);
+        },
+        .gem_sum => |*gm| {
+            const s_m = try ws.agg_a.matrix(gpa, n, d_h);
+            const sp_m = try ws.agg_b.matrix(gpa, n, d_h);
+            scatterSum(s_m, hv, batch);
+            @memset(sp_m.data, 0);
+            for (0..n_atoms) |i| {
+                const spr = sp_m.row(batch[i]);
+                const hr = hv.constRow(i);
+                for (0..d_h) |j| {
+                    const sig = 1.0 / (1.0 + @exp(-@as(f64, @floatCast(gm.p_logit[j]))));
+                    const pv = 1.0 + 4.0 * sig;
+                    const v: f64 = @floatCast(hr[j]);
+                    const sgn: f64 = if (v > 0) 1.0 else if (v < 0) -1.0 else 0.0;
+                    spr[j] += @floatCast(sgn * std.math.pow(f64, @abs(v) + 1e-4, pv));
+                }
+            }
+            const feat = try ws.agg_feat.matrix(gpa, n, 2 * d_h);
+            for (0..n) |i| {
+                const c: f64 = @floatCast(@max(counts[i], 1));
+                const dst_r = feat.row(i);
+                const spr = sp_m.constRow(i);
+                const sr = s_m.constRow(i);
+                for (0..d_h) |j| {
+                    const sig = 1.0 / (1.0 + @exp(-@as(f64, @floatCast(gm.p_logit[j]))));
+                    const inv_p = 1.0 / (1.0 + 4.0 * sig);
+                    const msp = @as(f64, @floatCast(spr[j])) / c;
+                    const sgn: f64 = if (msp > 0) 1.0 else if (msp < 0) -1.0 else 0.0;
+                    dst_r[j] = @floatCast(sgn * std.math.pow(f64, @abs(msp) + 1e-6, inv_p));
+                    dst_r[d_h + j] = sr[j] / 20.0;
+                }
+            }
+            try gm.proj.forward(gws, z, feat);
         },
     }
     if (model.bn) |bn| {

@@ -79,7 +79,16 @@ def row(name: str, cpu: list[float], gpu: list[float]) -> None:
     print(f"| {name} | {cell(cpu)} | {cell(gpu)} | {ratio:.2f}x |", flush=True)
 
 
-def train_data(n: int) -> Path:
+def default_smiles() -> Path:
+    if CHEMBL.exists():
+        return CHEMBL
+    pubchem = ROOT / "work/pubchem_20k.smi"
+    if pubchem.exists():
+        return pubchem
+    return CHEMBL
+
+
+def train_data(n: int, smiles_file: Path) -> Path:
     path = ROOT / f"work/bench_train/chembl_logp_{n}.csv"
     if path.exists():
         return path
@@ -90,7 +99,7 @@ def train_data(n: int) -> Path:
 
         rdBase.DisableLog("rdApp.*")
         rows = []
-        for line in open(CHEMBL):
+        for line in open(smiles_file):
             s = line.split()[0]
             m = Chem.MolFromSmiles(s)
             if m is not None:
@@ -101,11 +110,11 @@ def train_data(n: int) -> Path:
     return path
 
 
-def train_case(name: str, data: Path, extra: list[str], repeat: int) -> None:
+def train_case(name: str, data: Path, extra: list[str], repeat: int, accel: str) -> None:
     out = WORK / "out"
     base = [str(ZPROP), "train", "-i", str(data), "-o", str(out), "-q", "--pytorch-seed", "0"]
     cpu = timed([*base, *extra], repeat, out)
-    gpu = timed([*base, *extra, "--accelerator", "mps"], repeat, out)
+    gpu = timed([*base, *extra, "--accelerator", accel], repeat, out)
     row(name, cpu, gpu)
 
 
@@ -115,6 +124,8 @@ def main() -> int:
     )
     ap.add_argument("--parts", default="train,big,predict")
     ap.add_argument("--repeat", type=int, default=3)
+    ap.add_argument("--accelerator", default="gpu")
+    ap.add_argument("--smiles", type=Path, default=default_smiles())
     args = ap.parse_args()
     WORK.mkdir(parents=True, exist_ok=True)
     parts = args.parts.split(",")
@@ -125,17 +136,19 @@ def main() -> int:
             for name, margs in MODELS.items():
                 train_case(
                     f"train {n:,}, 5 epochs, {name}",
-                    train_data(n),
+                    train_data(n, args.smiles),
                     ["--epochs", "5", *margs],
                     args.repeat,
+                    args.accelerator,
                 )
     if "big" in parts:
         for n, b in ((2000, 256), (5000, 1024)):
             train_case(
                 f"train {n:,}, 3 epochs, d_h 2048 depth 6, batch {b}",
-                train_data(n),
+                train_data(n, args.smiles),
                 ["--epochs", "3", "--warmup-epochs", "1", "-b", str(b), *BIG],
                 max(1, args.repeat - 1),
+                args.accelerator,
             )
     if "predict" in parts:
         big_model = WORK / "random_2048_depth6.pt"
@@ -146,7 +159,7 @@ def main() -> int:
         for n in (20000, 100000):
             inp = WORK / f"predict_{n}.csv"
             if not inp.exists():
-                cm.write_input(inp, cm.read_smiles(CHEMBL, n, set()))
+                cm.write_input(inp, cm.read_smiles(args.smiles, n, set()))
             for mname, model in (
                 ("bundled d_h 300", bundled),
                 ("random d_h 2048 depth 6", big_model),
@@ -156,7 +169,7 @@ def main() -> int:
                 base = [str(ZPROP), "predict", "-i", str(inp), "-o", str(WORK / "p.csv")]
                 base += ["--model-paths", str(model), "--skip-invalid"]
                 cpu = timed(base, args.repeat)
-                gpu = timed([*base, "--accelerator", "mps"], args.repeat)
+                gpu = timed([*base, "--accelerator", args.accelerator], args.repeat)
                 row(f"predict {n:,}, {mname}", cpu, gpu)
     return 0
 

@@ -22,6 +22,7 @@ const zp = @import("zprop");
 const featurize = zp.featurize;
 const net = zp.net;
 const train = zp.train;
+const model_mod = zp.model;
 const split = zp.split;
 const Metric = zp.metrics.Metric;
 const csv = zp.csv;
@@ -62,9 +63,13 @@ pub const usage =
     \\  --data-seed N                  default 0 (replicate r: N + r)
     \\  --num-replicates N             default 1
     \\Model:
+    \\  --mp-type TYPE                 dmpnn|jk_dmpnn|vn_dmpnn|modern_dmpnn|modern_novn
+    \\  --from-foundation FILE         initialize encoder (and matching readout) from .pt/.ckpt
     \\  --message-hidden-dim N  --depth N  --message-bias  --undirected
-    \\  --dropout P  --batch-norm  --aggregation, --agg mean|sum|norm
-    \\  --aggregation-norm X  --activation RELU|LEAKYRELU|ELU|TANH|PRELU
+    \\  --dropout P  --batch-norm
+    \\  --aggregation, --agg NAME      mean|sum|norm|mean_sum|pna_sum|pna_log|pna_dual|
+    \\                                 pna_dual_smooth|pna_dual_balanced|gated_attn_sum|gem_sum
+    \\  --aggregation-norm X  --activation RELU|LEAKYRELU|ELU|TANH|PRELU|SILU|GELU
     \\  --ffn-hidden-dim N...  --ffn-num-layers N
     \\Optimization:
     \\  --epochs N (50)  --warmup-epochs N (2)  --init-lr --max-lr --final-lr
@@ -73,12 +78,15 @@ pub const usage =
     \\Other:
     \\  -t, --threads N                worker threads (default and most: one per
     \\                                 logical CPU); the results do not depend on it
-    \\  --accelerator cpu|auto|mps|gpu|metal
+    \\  --accelerator cpu|auto|gpu|cuda|mps|metal
     \\                                 cpu and auto (default): the CPU, the same bytes
-    \\                                 for any -t; mps, gpu and metal: the Apple GPU
-    \\                                 through Metal (float32 results that differ
-    \\                                 from the CPU's in rounding)
+    \\                                 for any -t; gpu, cuda, mps and metal: the GPU
+    \\                                 via Metal (macOS) or CUDA (Linux/NVIDIA)
+    \\                                 (float32 results differ only in rounding)
     \\  --devices auto|1               one device (others are refused)
+    \\  --precision fp32|tf32|bf16     GPU matrix precision (default: fp32;
+    \\                                 tf32 and bf16 use NVIDIA Tensor Cores
+    \\                                 with float32 accumulation)
     \\  --remove-checkpoints, --no-cache,
     \\  -n, --num-workers N            accepted, no effect
     \\  -q                             no per-epoch log
@@ -104,7 +112,7 @@ const refused = [_][]const u8{
     "--bond-descriptors-path",           "--constraints-path",                "--constraints-to-targets",
     "--use-cuikmolmaker-featurization",  "--config-path",                     "--checkpoint",
     "--freeze-encoder",                  "--model-frzn",                      "--frzn-ffn-layers",
-    "--from-foundation",                 "--mpn-shared",                      "--atom-messages",
+    "--mpn-shared",                      "--atom-messages",
     "--activation-args",                 "--atom-task-weights",               "--atom-ffn-hidden-dim",
     "--atom-ffn-num-layers",             "--atom-multiclass-num-classes",     "--bond-task-weights",
     "--bond-ffn-hidden-dim",             "--bond-ffn-num-layers",             "--bond-multiclass-num-classes",
@@ -140,6 +148,8 @@ const Options = struct {
     num_replicates: usize = 1,
     d_h: usize = 300,
     depth: usize = 3,
+    mp_type: net.MpType = .dmpnn,
+    from_foundation: ?[]const u8 = null,
     message_bias: bool = false,
     undirected: bool = false,
     dropout: f64 = 0,
@@ -148,6 +158,14 @@ const Options = struct {
     aggregation_norm: f64 = 100,
     activation: net.Activation = .relu,
     activation_name: []const u8 = "RELU",
+    set_atom_mode: bool = false,
+    set_mp_type: bool = false,
+    set_d_h: bool = false,
+    set_depth: bool = false,
+    set_message_bias: bool = false,
+    set_undirected: bool = false,
+    set_activation: bool = false,
+    set_aggregation: bool = false,
     ffn_hidden: []const usize = &.{300},
     ffn_layers: usize = 1,
     epochs: usize = 50,
@@ -170,6 +188,7 @@ const Options = struct {
     perturb_init: ?u64 = null,
     loss_function: ?[]const u8 = null,
     accelerator: main.Accelerator = .cpu,
+    precision: zp.gpu.Precision = .fp32,
 };
 
 fn eqlAny(a: []const u8, names: []const []const u8) bool {
@@ -245,6 +264,7 @@ fn parseArgs(cli: *Cli, args: []const [:0]const u8, o: *Options) !bool {
         } else if (eqlAny(a, &.{"--multi-hot-atom-featurizer-mode"})) {
             const v = try value(cli, args, &i, a);
             o.atom_mode = featurize.AtomMode.parse(v) orelse return cli.fail("unknown atom featurizer mode '{s}' (V1, V2, ORGANIC, RIGR)", .{v});
+            o.set_atom_mode = true;
         } else if (eqlAny(a, &.{"--keep-h"})) {
             o.mol.keep_h = true;
         } else if (eqlAny(a, &.{"--ignore-stereo"})) {
@@ -293,18 +313,29 @@ fn parseArgs(cli: *Cli, args: []const [:0]const u8, o: *Options) !bool {
             o.data_seed = try parseUsize(cli, try value(cli, args, &i, a), a, 0, std.math.maxInt(u32));
         } else if (eqlAny(a, &.{"--num-replicates"})) {
             o.num_replicates = try parseUsize(cli, try value(cli, args, &i, a), a, 1, 10000);
+        } else if (eqlAny(a, &.{"--mp-type"})) {
+            const v = try value(cli, args, &i, a);
+            o.mp_type = std.meta.stringToEnum(net.MpType, v) orelse
+                return cli.fail("--mp-type {s} is not supported (dmpnn, jk_dmpnn, vn_dmpnn, modern_dmpnn, modern_novn)", .{v});
+            o.set_mp_type = true;
+        } else if (eqlAny(a, &.{"--from-foundation"})) {
+            o.from_foundation = try value(cli, args, &i, a);
         } else if (eqlAny(a, &.{"--message-hidden-dim"})) {
             const v = try values(cli, args, &i, a);
             if (v.len > 1) return cli.fail("--message-hidden-dim: one value (multicomponent models are not supported)", .{});
             o.d_h = try parseUsize(cli, v[0], a, 1, 1 << 16);
+            o.set_d_h = true;
         } else if (eqlAny(a, &.{"--depth"})) {
             const v = try values(cli, args, &i, a);
             if (v.len > 1) return cli.fail("--depth: one value (multicomponent models are not supported)", .{});
             o.depth = try parseUsize(cli, v[0], a, 1, 100);
+            o.set_depth = true;
         } else if (eqlAny(a, &.{"--message-bias"})) {
             o.message_bias = true;
+            o.set_message_bias = true;
         } else if (eqlAny(a, &.{"--undirected"})) {
             o.undirected = true;
+            o.set_undirected = true;
         } else if (eqlAny(a, &.{"--dropout"})) {
             o.dropout = try parseF64(cli, try value(cli, args, &i, a), a);
             if (o.dropout < 0 or o.dropout >= 1) return cli.fail("--dropout must be in [0, 1)", .{});
@@ -312,7 +343,9 @@ fn parseArgs(cli: *Cli, args: []const [:0]const u8, o: *Options) !bool {
             o.batch_norm = true;
         } else if (eqlAny(a, &.{ "--aggregation", "--agg" })) {
             const v = try value(cli, args, &i, a);
-            o.aggregation = std.meta.stringToEnum(net.Aggregation, v) orelse return cli.fail("--aggregation {s} is not supported (mean, sum, norm)", .{v});
+            o.aggregation = std.meta.stringToEnum(net.Aggregation, v) orelse
+                return cli.fail("--aggregation {s} is not supported (mean, sum, norm, mean_sum, pna_sum, pna_log, pna_dual, pna_dual_smooth, pna_dual_balanced, gated_attn_sum, gem_sum)", .{v});
+            o.set_aggregation = true;
         } else if (eqlAny(a, &.{"--aggregation-norm"})) {
             o.aggregation_norm = try parseF64(cli, try value(cli, args, &i, a), a);
             if (o.aggregation_norm == 0) return cli.fail("--aggregation-norm must not be 0", .{});
@@ -331,9 +364,14 @@ fn parseArgs(cli: *Cli, args: []const [:0]const u8, o: *Options) !bool {
                 .tanh
             else if (std.mem.eql(u8, u, "PRELU"))
                 .prelu
+            else if (std.mem.eql(u8, u, "SILU"))
+                .silu
+            else if (std.mem.eql(u8, u, "GELU"))
+                .gelu
             else
-                return cli.fail("--activation {s} is not supported (RELU, LEAKYRELU, ELU, TANH, PRELU)", .{v});
+                return cli.fail("--activation {s} is not supported (RELU, LEAKYRELU, ELU, TANH, PRELU, SILU, GELU)", .{v});
             o.activation_name = try arena.dupe(u8, u);
+            o.set_activation = true;
         } else if (eqlAny(a, &.{"--ffn-hidden-dim"})) {
             const v = try values(cli, args, &i, a);
             const h = try arena.alloc(usize, v.len);
@@ -390,6 +428,8 @@ fn parseArgs(cli: *Cli, args: []const [:0]const u8, o: *Options) !bool {
             o.accelerator = try main.parseAccelerator(cli, try value(cli, args, &i, a));
         } else if (eqlAny(a, &.{"--devices"})) {
             try main.checkDevices(cli, try value(cli, args, &i, a));
+        } else if (eqlAny(a, &.{"--precision"})) {
+            o.precision = try main.parsePrecision(cli, try value(cli, args, &i, a));
         } else if (eqlAny(a, &.{ "-n", "--num-workers" })) {
             _ = try value(cli, args, &i, a);
         } else if (eqlAny(a, &refused)) {
@@ -425,6 +465,7 @@ fn parseArgs(cli: *Cli, args: []const [:0]const u8, o: *Options) !bool {
     if (o.epochs <= o.warmup_epochs) return cli.fail("--epochs ({d}) must be larger than --warmup-epochs ({d})", .{ o.epochs, o.warmup_epochs });
     if (o.splits_column != null and o.splits_file != null) return cli.fail("--splits-column and --splits-file cannot be combined", .{});
     if (o.init_lr <= 0 or o.max_lr <= 0 or o.final_lr <= 0) return cli.fail("learning rates must be positive", .{});
+    if (o.accelerator == .cpu and o.precision != .fp32) return cli.fail("--precision {t} requires a CUDA GPU (--accelerator cuda)", .{o.precision});
     return false;
 }
 
@@ -736,6 +777,8 @@ fn writeConfig(cli: *Cli, dir: []const u8, o: *const Options, seed: u64, seed_dr
     try w.print("task-type = \"{t}\"\n", .{o.task});
     if (o.task == .multiclass) try w.print("multiclass-num-classes = {d}\n", .{o.n_classes});
     try w.print("multi-hot-atom-featurizer-mode = \"{t}\"\nkeep-h = {}\nignore-stereo = {}\n", .{ o.atom_mode, o.mol.keep_h, o.mol.ignore_stereo });
+    try w.print("mp-type = \"{t}\"\n", .{o.mp_type});
+    if (o.from_foundation) |ff| try w.print("from-foundation = \"{s}\"\n", .{ff});
     try w.print("message-hidden-dim = [{d}]\ndepth = [{d}]\nmessage-bias = {}\nundirected = {}\ndropout = {d}\n", .{ o.d_h, o.depth, o.message_bias, o.undirected, o.dropout });
     try w.print("activation = \"{s}\"\naggregation = \"{t}\"\naggregation-norm = {d}\nbatch-norm = {}\n", .{ o.activation_name, o.aggregation, o.aggregation_norm, o.batch_norm });
     try w.writeAll("ffn-hidden-dim = [");
@@ -890,6 +933,103 @@ fn utcStamp(io: Io, buf: []u8) []const u8 {
     return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}-{d:0>2}-{d:0>2}", .{ day.year, md.month.numeric(), md.day_index + 1, ds.getHoursIntoDay(), ds.getMinutesIntoHour(), ds.getSecondsIntoMinute() }) catch "now";
 }
 
+fn validateAndInheritFoundation(cli: *Cli, o: *Options, fm: *const model_mod.Model) !void {
+    if (fm.message_passing != .bond) return cli.fail("--from-foundation: atom message passing in checkpoint is not supported", .{});
+    if (fm.V_scale != null or fm.E_scale != null) return cli.fail("--from-foundation: GraphTransform scaling in checkpoint is not supported", .{});
+    if (o.set_atom_mode and o.atom_mode != fm.atom_mode)
+        return cli.fail("--from-foundation: checkpoint uses {t} atom featurizer, conflicting with --multi-hot-atom-featurizer-mode {t}", .{ fm.atom_mode, o.atom_mode });
+    o.atom_mode = fm.atom_mode;
+    if (o.set_mp_type and o.mp_type != fm.mp_type)
+        return cli.fail("--from-foundation: checkpoint has mp_type '{t}', conflicting with --mp-type '{t}'", .{ fm.mp_type, o.mp_type });
+    o.mp_type = fm.mp_type;
+    if (o.set_d_h and o.d_h != fm.d_h)
+        return cli.fail("--from-foundation: checkpoint has message hidden dim {d}, conflicting with --message-hidden-dim {d}", .{ fm.d_h, o.d_h });
+    o.d_h = fm.d_h;
+    if (o.set_depth and o.depth != fm.depth)
+        return cli.fail("--from-foundation: checkpoint has depth {d}, conflicting with --depth {d}", .{ fm.depth, o.depth });
+    o.depth = fm.depth;
+    if (o.set_undirected and o.undirected != fm.undirected)
+        return cli.fail("--from-foundation: checkpoint has undirected={}, conflicting with --undirected", .{fm.undirected});
+    o.undirected = fm.undirected;
+
+    const is_modern = fm.mp_type == .modern_dmpnn or fm.mp_type == .modern_novn;
+    if (!is_modern) {
+        const bias_i = fm.W_i.bias != null;
+        if (fm.depth > 1 and bias_i != (fm.W_h.bias != null))
+            return cli.fail("--from-foundation: checkpoint W_i and W_h bias presence do not match", .{});
+        if (o.set_message_bias and !bias_i)
+            return cli.fail("--from-foundation: checkpoint has no message bias, conflicting with --message-bias", .{});
+        o.message_bias = bias_i;
+    } else {
+        o.message_bias = true;
+    }
+
+    const fm_act: net.Activation = switch (fm.tau) {
+        .relu => .relu,
+        .leaky_relu => |s| .{ .leaky_relu = s },
+        .elu => |a| if (@abs(a - 1.0) > 1e-6)
+            return cli.fail("--from-foundation: ELU alpha={d} in checkpoint is not supported for training (only 1.0)", .{a})
+        else
+            .{ .elu = a },
+        .tanh => .tanh,
+        .prelu => |w| if (w.len != 1)
+            return cli.fail("--from-foundation: per-column PReLU in checkpoint is not supported for training", .{})
+        else
+            .prelu,
+        .silu => .silu,
+        .gelu => .gelu,
+        .selu => return cli.fail("--from-foundation: SELU activation in checkpoint is not supported for training", .{}),
+    };
+    const fm_act_name: []const u8 = switch (fm_act) {
+        .relu => "RELU",
+        .leaky_relu => "LEAKYRELU",
+        .elu => "ELU",
+        .tanh => "TANH",
+        .prelu => "PRELU",
+        .silu => "SILU",
+        .gelu => "GELU",
+    };
+    if (o.set_activation and !std.mem.eql(u8, o.activation_name, fm_act_name))
+        return cli.fail("--from-foundation: checkpoint uses {s}, conflicting with --activation {s}", .{ fm_act_name, o.activation_name });
+    o.activation = fm_act;
+    o.activation_name = fm_act_name;
+
+    const fm_agg: net.Aggregation = switch (fm.agg) {
+        .mean => .mean,
+        .sum => .sum,
+        .norm => .norm,
+        .mean_sum => .mean_sum,
+        .pna_sum => .pna_sum,
+        .pna_log => .pna_log,
+        .pna_dual => .pna_dual,
+        .pna_dual_smooth => .pna_dual_smooth,
+        .pna_dual_balanced => .pna_dual_balanced,
+        .gated_attn_sum => .gated_attn_sum,
+        .gem_sum => .gem_sum,
+        .attentive => return cli.fail("--from-foundation: attentive aggregation in checkpoint is not supported for training", .{}),
+    };
+    if (fm_agg.isLearned()) {
+        if (o.set_aggregation and o.aggregation != fm_agg)
+            return cli.fail("--from-foundation: checkpoint has learned readout '{t}', conflicting with --aggregation '{t}'", .{ fm_agg, o.aggregation });
+        o.aggregation = fm_agg;
+    } else if (!o.set_aggregation) {
+        o.aggregation = fm_agg;
+        switch (fm.agg) {
+            .norm => |nv| o.aggregation_norm = nv,
+            else => {},
+        }
+    }
+}
+
+fn validateArch(cli: *Cli, o: *const Options) !void {
+    if (o.mp_type != .dmpnn and o.undirected)
+        return cli.fail("--undirected is only supported with --mp-type dmpnn", .{});
+    if ((o.mp_type == .modern_dmpnn or o.mp_type == .modern_novn) and o.depth < 2)
+        return cli.fail("--mp-type {t} requires --depth >= 2", .{o.mp_type});
+    if (o.aggregation == .gated_attn_sum and o.d_h % 4 != 0)
+        return cli.fail("--aggregation gated_attn_sum requires --message-hidden-dim ({d}) divisible by 4", .{o.d_h});
+}
+
 // --- the command ---------------------------------------------------------------
 
 pub fn run(cli: *Cli, args: []const [:0]const u8) !u8 {
@@ -898,11 +1038,25 @@ pub fn run(cli: *Cli, args: []const [:0]const u8) !u8 {
     const arena = cli.init.arena.allocator();
     var o: Options = .{};
     if (try parseArgs(cli, args, &o)) return 0;
+    var foundation_model: ?model_mod.Model = null;
+    defer if (foundation_model) |*fm| fm.deinit();
+    if (o.from_foundation) |path| {
+        if (!(std.mem.endsWith(u8, path, ".pt") or std.mem.endsWith(u8, path, ".ckpt")))
+            return cli.fail("--from-foundation '{s}': expected a .pt or .ckpt file", .{path});
+        const bytes = Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited) catch |err|
+            return cli.fail("--from-foundation: cannot read '{s}': {t}", .{ path, err });
+        defer gpa.free(bytes);
+        var diag: model_mod.Diagnostic = .{};
+        foundation_model = model_mod.load(gpa, bytes, .{ .atom_mode = if (o.set_atom_mode) o.atom_mode else null }, &diag) catch |err|
+            return cli.fail("--from-foundation '{s}': {s} ({t})", .{ path, diag.message(), err });
+        try validateAndInheritFoundation(cli, &o, &foundation_model.?);
+    }
+    try validateArch(cli, &o);
     const t_start = Io.Clock.Timestamp.now(io, .awake);
     // The GPU first: when it cannot be used, nothing has been written.
     var gctx: ?*zp.gpu.Context = null;
     defer if (gctx) |c| c.deinit();
-    if (o.accelerator == .gpu) gctx = try main.openGpu(cli, "training steps, validation and test predictions on the GPU; reading, featurization, splits, batching, metrics and writing on the CPU");
+    if (o.accelerator != .cpu) gctx = try main.openGpu(cli, o.accelerator, o.precision, "training steps, validation and test predictions on the GPU; reading, featurization, splits, batching, metrics and writing on the CPU");
     var prof_state = zp.profile.Profile.init(io);
     const prof: ?*zp.profile.Profile = if (o.profile) &prof_state else null;
 
@@ -966,6 +1120,7 @@ pub fn run(cli: *Cli, args: []const [:0]const u8) !u8 {
         .d_e = o.atom_mode.bondDim(),
         .d_h = o.d_h,
         .depth = o.depth,
+        .mp_type = o.mp_type,
         .message_bias = o.message_bias,
         .undirected = o.undirected,
         .activation = o.activation,
@@ -997,6 +1152,7 @@ pub fn run(cli: *Cli, args: []const [:0]const u8) !u8 {
         .task_weights = task_w,
         .output_columns = tbl.target_names,
         .perturb_init = o.perturb_init,
+        .foundation = if (foundation_model) |*fm| fm else null,
     };
     const data: train.Dataset = .{ .graphs = graphs, .y = targets.y, .w = targets.w, .t = t };
 
@@ -1019,7 +1175,7 @@ pub fn run(cli: *Cli, args: []const [:0]const u8) !u8 {
             Io.Dir.cwd().createDirPath(io, model_dir) catch |err| return cli.fail("cannot create '{s}': {t}", .{ model_dir, err });
             const t0 = Io.Clock.Timestamp.now(io, .awake);
             const res = rep.trainModel(j) catch |err| {
-                if (gctx) |c| if (c.diag.len > 0) return cli.fail("--accelerator mps: {s} ({t})", .{ c.diag.message(), err });
+                if (gctx) |c| if (c.diag.len > 0) return cli.fail("--accelerator {s}: {s} ({t})", .{ o.accelerator.flagName(), c.diag.message(), err });
                 return err;
             };
             t_train += main.secondsSince(io, t0);

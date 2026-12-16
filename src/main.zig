@@ -52,11 +52,15 @@ const usage =
     \\                                 empty instead of failing
     \\  --timing                       report featurization and network time
     \\  --profile                      time per phase
-    \\  --accelerator cpu|auto|mps|gpu|metal
-    \\                                 cpu and auto (default): the CPU; mps, gpu and
-    \\                                 metal: the Apple GPU through Metal (results
-    \\                                 agree with the CPU's to float32 rounding)
+    \\  --accelerator cpu|auto|gpu|cuda|mps|metal
+    \\                                 cpu and auto (default): the CPU; gpu, cuda,
+    \\                                 mps and metal: the GPU via Metal (macOS) or
+    \\                                 CUDA (Linux/NVIDIA), agreeing with the CPU
+    \\                                 to float32 rounding
     \\  --devices auto|1               one device (others are refused)
+    \\  --precision fp32|tf32|bf16     GPU matrix precision (default: fp32;
+    \\                                 tf32 and bf16 use NVIDIA Tensor Cores
+    \\                                 with float32 accumulation)
     \\
     \\predict:
     \\  --raw-outputs                  write every output of the head (variance,
@@ -87,22 +91,48 @@ const Options = struct {
     raw_outputs: bool = false,
     ffn_block_index: i64 = -1,
     accelerator: Accelerator = .cpu,
+    precision: zp.gpu.Precision = .fp32,
     profile: bool = false,
 };
 
 /// Where the network runs.
-pub const Accelerator = enum { cpu, gpu };
+pub const Accelerator = enum {
+    cpu,
+    gpu,
+    metal,
+    cuda,
+
+    pub fn flagName(self: Accelerator) []const u8 {
+        return switch (self) {
+            .cpu => "cpu",
+            .gpu => "gpu",
+            .metal => "mps",
+            .cuda => "cuda",
+        };
+    }
+
+    pub fn backend(self: Accelerator) zp.gpu.Backend {
+        return switch (self) {
+            .cpu => unreachable,
+            .gpu => .auto,
+            .metal => .metal,
+            .cuda => .cuda,
+        };
+    }
+};
 
 /// chemprop's (Lightning's) `--accelerator` values: `cpu` and `auto` run
-/// on the CPU; `mps`, `gpu` and `metal` on the Apple GPU. Anything else
-/// (`cuda`, `tpu`, ...) is refused, never ignored.
+/// on the CPU; `gpu` picks the platform GPU; `mps`/`metal` select Metal;
+/// `cuda` selects CUDA. Anything else (`tpu`, ...) is refused.
 pub fn parseAccelerator(cli: *Cli, v: []const u8) !Accelerator {
     var lower: [16]u8 = undefined;
-    if (v.len > lower.len) return cli.fail("--accelerator {s} is not supported (cpu, auto, mps, gpu, metal)", .{v});
+    if (v.len > lower.len) return cli.fail("--accelerator {s} is not supported (cpu, auto, gpu, cuda, mps, metal)", .{v});
     const l = std.ascii.lowerString(&lower, v);
     if (std.mem.eql(u8, l, "cpu") or std.mem.eql(u8, l, "auto")) return .cpu;
-    if (std.mem.eql(u8, l, "mps") or std.mem.eql(u8, l, "gpu") or std.mem.eql(u8, l, "metal")) return .gpu;
-    return cli.fail("--accelerator {s} is not supported: zprop runs on the CPU (cpu, auto) or on an Apple GPU through Metal (mps, gpu, metal)", .{v});
+    if (std.mem.eql(u8, l, "gpu")) return .gpu;
+    if (std.mem.eql(u8, l, "mps") or std.mem.eql(u8, l, "metal")) return .metal;
+    if (std.mem.eql(u8, l, "cuda")) return .cuda;
+    return cli.fail("--accelerator {s} is not supported: zprop runs on the CPU (cpu, auto) or GPU (gpu, cuda, mps, metal)", .{v});
 }
 
 /// `--devices`: zprop uses one device (Lightning's `auto`, `1`, `-1`).
@@ -111,14 +141,34 @@ pub fn checkDevices(cli: *Cli, v: []const u8) !void {
     return cli.fail("--devices {s} is not supported: zprop uses one device (auto, 1)", .{v});
 }
 
-/// Opens the GPU for `--accelerator mps`, or fails with the reason (no
+/// GPU matrix precision: `fp32` (default, exact), `tf32`, or `bf16`
+/// (NVIDIA Tensor Cores with float32 accumulation).
+pub fn parsePrecision(cli: *Cli, v: []const u8) !zp.gpu.Precision {
+    var lower: [16]u8 = undefined;
+    if (v.len > lower.len) return cli.fail("--precision {s} is not supported (fp32, tf32, bf16)", .{v});
+    const l = std.ascii.lowerString(&lower, v);
+    if (std.mem.eql(u8, l, "fp32") or std.mem.eql(u8, l, "32") or std.mem.eql(u8, l, "32-true")) return .fp32;
+    if (std.mem.eql(u8, l, "tf32")) return .tf32;
+    if (std.mem.eql(u8, l, "bf16") or std.mem.eql(u8, l, "bf16-mixed")) return .bf16;
+    return cli.fail("--precision {s} is not supported (fp32, tf32, bf16)", .{v});
+}
+
+/// Opens the GPU for `--accelerator`, or fails with the reason (no
 /// fallback to the CPU).
-pub fn openGpu(cli: *Cli, what: []const u8) !*zp.gpu.Context {
+pub fn openGpu(cli: *Cli, acc: Accelerator, precision: zp.gpu.Precision, what: []const u8) !*zp.gpu.Context {
     var diag: zp.gpu.Diag = .{};
-    const ctx = zp.gpu.Context.init(cli.init.gpa, &diag) catch |err| {
-        return cli.fail("--accelerator mps: cannot use the GPU: {s} ({t})", .{ diag.message(), err });
+    const ctx = zp.gpu.Context.initWith(cli.init.gpa, acc.backend(), &diag) catch |err| {
+        return cli.fail("--accelerator {s}: cannot use the GPU: {s} ({t})", .{ acc.flagName(), diag.message(), err });
     };
-    cli.stderr.print("zprop: GPU {s} (Metal): {s}\n", .{ ctx.dev.name(), what }) catch {};
+    errdefer ctx.deinit();
+    ctx.setPrecision(precision) catch |err| {
+        return cli.fail("--precision {t}: {s} ({t})", .{ precision, ctx.diag.message(), err });
+    };
+    if (precision == .fp32) {
+        cli.stderr.print("zprop: GPU {s} ({s}): {s}\n", .{ ctx.dev.name(), ctx.dev.backendName(), what }) catch {};
+    } else {
+        cli.stderr.print("zprop: GPU {s} ({s}, {t}): {s}\n", .{ ctx.dev.name(), ctx.dev.backendName(), precision, what }) catch {};
+    }
     return ctx;
 }
 
@@ -242,6 +292,8 @@ fn parseArgs(cli: *Cli, args: []const [:0]const u8, o: *Options) !bool {
             o.accelerator = try parseAccelerator(cli, try optionValue(cli, args, &i, a));
         } else if (isOneOf(a, &.{"--devices"})) {
             try checkDevices(cli, try optionValue(cli, args, &i, a));
+        } else if (isOneOf(a, &.{"--precision"})) {
+            o.precision = try parsePrecision(cli, try optionValue(cli, args, &i, a));
         } else if (isOneOf(a, &.{"--raw-outputs"}) and o.command == .predict) {
             o.raw_outputs = true;
         } else if (isOneOf(a, &.{"--ffn-block-index"}) and o.command == .fingerprint) {
@@ -261,7 +313,8 @@ fn parseArgs(cli: *Cli, args: []const [:0]const u8, o: *Options) !bool {
     if (o.input == null) return cli.fail("missing -i/--test-path", .{});
     if (o.command != .featurize and o.model_paths.items.len == 0) return cli.fail("missing --model-paths", .{});
     if (o.command == .featurize and o.model_paths.items.len > 0) return cli.fail("featurize takes no model", .{});
-    if (o.command == .featurize and o.accelerator == .gpu) return cli.fail("featurize runs on the CPU only (--accelerator {s} is not supported there)", .{"mps"});
+    if (o.command == .featurize and o.accelerator != .cpu) return cli.fail("featurize runs on the CPU only (--accelerator {s} is not supported there)", .{o.accelerator.flagName()});
+    if (o.accelerator == .cpu and o.precision != .fp32) return cli.fail("--precision {t} requires a CUDA GPU (--accelerator cuda)", .{o.precision});
     return false;
 }
 
@@ -385,6 +438,10 @@ fn loadModels(cli: *Cli, o: *const Options) ![]Model {
         var diag: model_mod.Diagnostic = .{};
         m.* = model_mod.load(gpa, bytes, .{ .atom_mode = o.atom_mode }, &diag) catch |err|
             return cli.fail("'{s}': {s} ({t})", .{ p, diag.message(), err });
+        if (o.command == .predict and m.is_encoder_only)
+            return cli.fail("'{s}' is an encoder-only checkpoint; use 'zprop fingerprint' or 'zprop train --from-foundation'", .{p});
+        if (o.command == .fingerprint and m.is_encoder_only and o.ffn_block_index > 0)
+            return cli.fail("'{s}' is an encoder-only checkpoint and has no FFN blocks (--ffn-block-index must be <= 0)", .{p});
     }
     for (models[1..], o.model_paths.items[1..]) |*m, p| {
         const m0 = &models[0];
@@ -458,7 +515,7 @@ fn runModels(cli: *Cli, o: *Options) !u8 {
     // The GPU first: when it cannot be used, nothing has been written.
     var gctx: ?*zp.gpu.Context = null;
     defer if (gctx) |c| c.deinit();
-    if (o.accelerator == .gpu) gctx = try openGpu(cli, "message passing, aggregation and the FFN on the GPU; featurization, batching and the predictor heads on the CPU");
+    if (o.accelerator != .cpu) gctx = try openGpu(cli, o.accelerator, o.precision, "message passing, aggregation and the FFN on the GPU; featurization, batching and the predictor heads on the CPU");
     const models = try loadModels(cli, o);
     defer for (models) |*m| m.deinit();
     var input = try readInput(cli, o);
@@ -513,7 +570,7 @@ fn runModels(cli: *Cli, o: *Options) !u8 {
         var made: usize = 0;
         errdefer for (gm[0..made]) |*g| g.deinit();
         for (models, gm) |*m, *g| {
-            g.* = zp.gpu_model.Model.init(c, gpa, m) catch |err| return cli.fail("--accelerator mps: {s} ({t})", .{ c.diag.message(), err });
+            g.* = zp.gpu_model.Model.init(c, gpa, m) catch |err| return cli.fail("--accelerator {s}: {s} ({t})", .{ o.accelerator.flagName(), c.diag.message(), err });
             made += 1;
         }
         gmodels = gm;
@@ -648,7 +705,7 @@ fn runModelsGpu(cli: *Cli, o: *const Options, pool: *zchem.parallel.Pool, runner
         if (net_err) |err| {
             if (end < n) if (job.result) |nf| freeChunk(gpa, nf) else |_| {};
             if (err == error.OutOfMemory) return err;
-            return cli.fail("--accelerator mps: {s} ({t})", .{ runner.ctx.diag.message(), err });
+            return cli.fail("--accelerator {s}: {s} ({t})", .{ o.accelerator.flagName(), runner.ctx.diag.message(), err });
         }
         freeChunk(gpa, f);
         cur = null;

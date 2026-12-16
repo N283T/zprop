@@ -119,9 +119,20 @@ def numbers_nan(path: Path, skip: int) -> np.ndarray:
     return np.array([[float(x) if x else np.nan for x in r[skip:]] for r in rows])
 
 
-def compare_one(model: Path, inp: Path, work: Path, fp_indices: list[int]) -> tuple[Diff, Diff]:
+def default_smiles() -> Path:
+    if CHEMBL.exists():
+        return CHEMBL
+    pubchem = ROOT / "work/pubchem_20k.smi"
+    if pubchem.exists():
+        return pubchem
+    return CHEMBL
+
+
+def compare_one(
+    model: Path, inp: Path, work: Path, fp_indices: list[int], accel: str
+) -> tuple[Diff, Diff]:
     pred, fps = Diff(), Diff()
-    for dev in ("cpu", "mps"):
+    for dev in ("cpu", accel):
         run(
             "predict",
             "-i",
@@ -134,9 +145,9 @@ def compare_one(model: Path, inp: Path, work: Path, fp_indices: list[int]) -> tu
             "--accelerator",
             dev,
         )
-    pred.add(numbers(work / "p_cpu.csv", 1), numbers(work / "p_mps.csv", 1))
+    pred.add(numbers(work / "p_cpu.csv", 1), numbers(work / f"p_{accel}.csv", 1))
     for i in fp_indices:
-        for dev in ("cpu", "mps"):
+        for dev in ("cpu", accel):
             run(
                 "fingerprint",
                 "-i",
@@ -150,11 +161,12 @@ def compare_one(model: Path, inp: Path, work: Path, fp_indices: list[int]) -> tu
                 "--accelerator",
                 dev,
             )
-        fps.add(numbers(work / "f_cpu_0.csv", 0), numbers(work / "f_mps_0.csv", 0))
+        fps.add(numbers(work / "f_cpu_0.csv", 0), numbers(work / f"f_{accel}_0.csv", 0))
     return pred, fps
 
 
 def cmd_inference(args: argparse.Namespace) -> int:
+    accel: str = args.accelerator
     smiles = cm.read_smiles(args.smiles, args.limit, set())
     work = ROOT / "work/compare_gpu/inference"
     work.mkdir(parents=True, exist_ok=True)
@@ -173,7 +185,7 @@ def cmd_inference(args: argparse.Namespace) -> int:
     bad = 0
     total_pred, total_fp = Diff(), Diff()
     for name, path in models:
-        pred, fps = compare_one(path, inp, work, [0, 1, -1])
+        pred, fps = compare_one(path, inp, work, [0, 1, -1], accel)
         for d, t in ((pred, total_pred), (fps, total_fp)):
             t.rel += d.rel
             t.max_abs = max(t.max_abs, d.max_abs)
@@ -203,7 +215,7 @@ def cmd_inference(args: argparse.Namespace) -> int:
             "-b",
             b,
             "--accelerator",
-            "mps",
+            accel,
         )
         outs.append(out)
     same_b = filecmp.cmp(outs[0], outs[1], shallow=False)
@@ -226,7 +238,7 @@ def cmd_inference(args: argparse.Namespace) -> int:
     rows = smiles[:300]
     rows[7], rows[150] = "not_a_smiles", "C1CC"
     cm.write_input(bad_inp, rows)
-    for dev in ("cpu", "mps"):
+    for dev in ("cpu", accel):
         run(
             "predict",
             "-i",
@@ -241,7 +253,7 @@ def cmd_inference(args: argparse.Namespace) -> int:
         )
     for suffix in ("", "_individual"):
         a = numbers_nan(work / f"ens_cpu{suffix}.csv", 1)
-        b = numbers_nan(work / f"ens_mps{suffix}.csv", 1)
+        b = numbers_nan(work / f"ens_{accel}{suffix}.csv", 1)
         same_empty = bool((np.isnan(a) == np.isnan(b)).all())
         keep = ~np.isnan(a).any(axis=1)
         d = Diff()
@@ -252,9 +264,9 @@ def cmd_inference(args: argparse.Namespace) -> int:
     return 1 if bad else 0
 
 
-def make_data(path: Path, n: int) -> None:
+def make_data(path: Path, n: int, smiles_file: Path) -> None:
     rows = []
-    for line in open(CHEMBL):
+    for line in open(smiles_file):
         s = line.split()[0]
         m = Chem.MolFromSmiles(s)
         if m is None:
@@ -315,20 +327,21 @@ def test_scores(log: str) -> dict[str, float]:
 
 
 def cmd_learning(args: argparse.Namespace) -> int:
+    accel: str = args.accelerator
     work = ROOT / "work/compare_gpu/learning"
     work.mkdir(parents=True, exist_ok=True)
     data = work / f"chembl_{args.n}.csv"
     if not data.exists():
-        make_data(data, args.n)
+        make_data(data, args.n, args.smiles)
     print(
         f"{args.n} ChEMBL molecules, {args.epochs} epochs, seeds 0..{args.seeds - 1}; "
         "mean (sd) over seeds; diff = GPU mean - CPU mean, in units of the pooled sd"
     )
     for task, (targs, _) in TASKS.items():
         for sname, sargs in SETTINGS.items():
-            res: dict[str, dict[str, list[float]]] = {"cpu": {}, "mps": {}}
+            res: dict[str, dict[str, list[float]]] = {"cpu": {}, accel: {}}
             for seed in range(args.seeds):
-                for dev in ("cpu", "mps"):
+                for dev in ("cpu", accel):
                     log = train(
                         data,
                         work / f"out_{dev}",
@@ -346,7 +359,7 @@ def cmd_learning(args: argparse.Namespace) -> int:
                     for m, v in test_scores(log).items():
                         res[dev].setdefault(m, []).append(v)
             for m in res["cpu"]:
-                c, g = np.array(res["cpu"][m]), np.array(res["mps"][m])
+                c, g = np.array(res["cpu"][m]), np.array(res[accel][m])
                 sd = float(np.sqrt((c.var(ddof=1) + g.var(ddof=1)) / 2)) if len(c) > 1 else 0.0
                 diff = g.mean() - c.mean()
                 print(
@@ -359,11 +372,12 @@ def cmd_learning(args: argparse.Namespace) -> int:
 
 
 def cmd_determinism(args: argparse.Namespace) -> int:
+    accel: str = args.accelerator
     work = ROOT / "work/compare_gpu/determinism"
     work.mkdir(parents=True, exist_ok=True)
     data = work / "data.csv"
     if not data.exists():
-        make_data(data, 3000)
+        make_data(data, 3000, args.smiles)
     bad = 0
     for name, extra in (
         ("default", []),
@@ -387,7 +401,7 @@ def cmd_determinism(args: argparse.Namespace) -> int:
                     "--pytorch-seed",
                     "3",
                     "--accelerator",
-                    "mps",
+                    accel,
                     "--save-smiles-splits",
                     *threads,
                     *extra,
@@ -409,11 +423,12 @@ def cmd_determinism(args: argparse.Namespace) -> int:
 def cmd_chemprop(args: argparse.Namespace) -> int:
     from chemprop.models import MPNN
 
+    accel: str = args.accelerator
     work = ROOT / "work/compare_gpu/chemprop"
     work.mkdir(parents=True, exist_ok=True)
     data = work / "data.csv"
     if not data.exists():
-        make_data(data, 2000)
+        make_data(data, 2000, args.smiles)
     smiles = pd.read_csv(data)["smiles"].tolist()[:1000]
     inp = work / "input.csv"
     cm.write_input(inp, smiles)
@@ -428,13 +443,13 @@ def cmd_chemprop(args: argparse.Namespace) -> int:
         train(
             data,
             out,
-            [*targs, *extra, "--epochs", "5", "--pytorch-seed", "1", "--accelerator", "mps"],
+            [*targs, *extra, "--epochs", "5", "--pytorch-seed", "1", "--accelerator", accel],
         )
         best = out / "model_0/best.pt"
         model = MPNN.load_from_file(best, map_location="cpu", strict=True)
         ref, _ = cm.chemprop_outputs(model, smiles, [])
         ref = ref.astype(np.float64)
-        for dev in ("cpu", "mps"):
+        for dev in ("cpu", accel):
             p = work / f"pred_{task}_{dev}.csv"
             run(
                 "predict",
@@ -465,15 +480,18 @@ def main() -> int:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
+    ap.add_argument("--accelerator", default="gpu")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("inference")
     p.add_argument("smiles", type=Path)
     p.add_argument("--limit", type=int, default=5000)
     p.add_argument("--d-h", type=int, default=300)
     p.add_argument("--seed", type=int, default=0)
-    sub.add_parser("determinism")
-    sub.add_parser("chemprop")
+    for name in ("determinism", "chemprop"):
+        sp = sub.add_parser(name)
+        sp.add_argument("--smiles", type=Path, default=default_smiles())
     p = sub.add_parser("learning")
+    p.add_argument("--smiles", type=Path, default=default_smiles())
     p.add_argument("--n", type=int, default=5000)
     p.add_argument("--seeds", type=int, default=5)
     p.add_argument("--epochs", type=int, default=20)

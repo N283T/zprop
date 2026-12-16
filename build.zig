@@ -1,14 +1,35 @@
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
-    const target = b.standardTargetOptions(.{});
+    var target = b.standardTargetOptions(.{});
+    if (target.query.isNative() and target.result.os.tag == .linux and target.result.abi.isGnu()) {
+        if (target.result.dynamic_linker.get()) |dl| {
+            if (std.mem.startsWith(u8, dl, "/nix/store/")) {
+                const std_dl = target.result.standardDynamicLinkerPath();
+                if (std_dl.get()) |path| {
+                    if (std.Io.Dir.accessAbsolute(b.graph.io, path, .{})) |_| {
+                        var q = target.query;
+                        q.cpu_arch = target.result.cpu.arch;
+                        q.cpu_model = .{ .explicit = target.result.cpu.model };
+                        q.cpu_features_add = target.result.cpu.features;
+                        q.os_tag = target.result.os.tag;
+                        q.abi = target.result.abi;
+                        q.dynamic_linker = std_dl;
+                        target = b.resolveTargetQuery(q);
+                    } else |_| {}
+                }
+            }
+        }
+    }
     const optimize = b.standardOptimizeOption(.{});
+    const link_libc: ?bool = if (target.result.os.tag == .linux and target.result.abi.isGnu()) true else null;
     const zchem = b.dependency("zchem", .{ .target = target, .optimize = optimize }).module("zchem");
 
     const lib = b.addModule("zprop", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = link_libc,
         .imports = &.{.{ .name = "zchem", .module = zchem }},
     });
 
@@ -18,6 +39,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = link_libc,
             .imports = &.{
                 .{ .name = "zchem", .module = zchem },
                 .{ .name = "zprop", .module = lib },
@@ -45,6 +67,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/bench_gpu.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = link_libc,
             .imports = &.{.{ .name = "zprop", .module = lib }},
         }),
     });
@@ -62,6 +85,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("tests/fixtures.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = link_libc,
             .imports = &.{
                 .{ .name = "zchem", .module = zchem },
                 .{ .name = "zprop", .module = lib },
@@ -76,6 +100,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("tests/training.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = link_libc,
             .imports = &.{
                 .{ .name = "zchem", .module = zchem },
                 .{ .name = "zprop", .module = lib },
@@ -84,12 +109,13 @@ pub fn build(b: *std.Build) void {
         .filters = test_filters,
     });
     test_step.dependOn(&b.addRunArtifact(training_tests).step);
-    // The GPU passes against the CPU's (skipped without a Metal device).
+    // The GPU passes against the CPU's (skipped without a GPU device).
     const gpu_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/gpu.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = link_libc,
             .imports = &.{
                 .{ .name = "zchem", .module = zchem },
                 .{ .name = "zprop", .module = lib },

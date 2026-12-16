@@ -192,6 +192,8 @@ fn activationValue(p: *Pickler, act: net.Activation) !void {
         .relu => try p.string("relu"),
         .tanh => try p.string("tanh"),
         .prelu => try p.string("prelu"),
+        .silu => try p.string("silu"),
+        .gelu => try p.string("gelu"),
         // chemprop's string "elu" builds nn.ELU() (alpha 1); another alpha
         // needs the module.
         .elu => |alpha| if (alpha == 1.0) try p.string("elu") else {
@@ -211,6 +213,18 @@ fn activationValue(p: *Pickler, act: net.Activation) !void {
     }
 }
 
+fn archSpecActName(act: net.Activation) []const u8 {
+    return switch (act) {
+        .relu => "relu",
+        .tanh => "tanh",
+        .prelu => "prelu",
+        .silu => "silu",
+        .gelu => "gelu",
+        .elu => "elu",
+        .leaky_relu => "leakyrelu",
+    };
+}
+
 fn predictorClass(t: net.Task) []const u8 {
     return switch (t) {
         .regression => "RegressionFFN",
@@ -225,8 +239,33 @@ pub fn write(gpa: Allocator, m: Model) ![]u8 {
     defer p.deinit();
     const a = m.arch;
     const l = m.layout;
+    const is_modern_spec = a.mp_type != .dmpnn or a.aggregation.isLearned() or a.activation == .silu or a.activation == .gelu;
     try p.op("\x80\x02");
     try p.dict();
+
+    if (is_modern_spec) {
+        try p.key("arch_spec");
+        try p.dict();
+        try p.key("d_v");
+        try p.int(@intCast(a.d_v));
+        try p.key("d_e");
+        try p.int(@intCast(a.d_e));
+        try p.key("d_h");
+        try p.int(@intCast(a.d_h));
+        try p.key("depth");
+        try p.int(@intCast(a.depth));
+        try p.key("mp_type");
+        try p.string(@tagName(a.mp_type));
+        try p.key("agg_type");
+        try p.string(@tagName(a.aggregation));
+        try p.key("activation");
+        try p.string(archSpecActName(a.activation));
+        try p.key("bias");
+        try p.boolean(a.message_bias or a.isModern());
+        try p.key("undirected");
+        try p.boolean(a.undirected);
+        try p.endDict();
+    }
 
     // hyper_parameters
     try p.key("hyper_parameters");
@@ -252,7 +291,7 @@ pub fn write(gpa: Allocator, m: Model) ![]u8 {
         try p.int(@intCast(kv[1]));
     }
     try p.key("bias");
-    try p.boolean(a.message_bias);
+    try p.boolean(a.message_bias or a.isModern());
     try p.key("depth");
     try p.int(@intCast(a.depth));
     try p.key("dropout");
@@ -283,6 +322,7 @@ pub fn write(gpa: Allocator, m: Model) ![]u8 {
         .mean => "MeanAggregation",
         .sum => "SumAggregation",
         .norm => "NormAggregation",
+        else => "MeanAggregation",
     });
     try p.endDict();
     try p.key("predictor");
@@ -326,26 +366,60 @@ pub fn write(gpa: Allocator, m: Model) ![]u8 {
     try p.key("state_dict");
     try p.dict();
     const params = m.params;
+    const dh = a.d_h;
     const dvde = a.d_v + a.d_e;
-    try p.floats("message_passing.W_i.weight", params[l.w_i..][0 .. a.d_h * dvde], &.{ a.d_h, dvde });
-    if (l.b_i) |o| try p.floats("message_passing.W_i.bias", params[o..][0..a.d_h], &.{a.d_h});
-    try p.floats("message_passing.W_h.weight", params[l.w_h..][0 .. a.d_h * a.d_h], &.{ a.d_h, a.d_h });
-    if (l.b_h) |o| try p.floats("message_passing.W_h.bias", params[o..][0..a.d_h], &.{a.d_h});
-    try p.floats("message_passing.W_o.weight", params[l.w_o..][0 .. a.d_h * (a.d_v + a.d_h)], &.{ a.d_h, a.d_v + a.d_h });
-    try p.floats("message_passing.W_o.bias", params[l.b_o..][0..a.d_h], &.{a.d_h});
+    var name_buf: [96]u8 = undefined;
+    try p.floats("message_passing.W_i.weight", params[l.w_i..][0 .. dh * dvde], &.{ dh, dvde });
+    if (l.b_i) |o| try p.floats("message_passing.W_i.bias", params[o..][0..dh], &.{dh});
+    if (!a.isModern()) {
+        try p.floats("message_passing.W_h.weight", params[l.w_h..][0 .. dh * dh], &.{ dh, dh });
+        if (l.b_h) |o| try p.floats("message_passing.W_h.bias", params[o..][0..dh], &.{dh});
+        if (l.hop_logits) |o| try p.floats("message_passing.hop_logits", params[o..][0 .. a.depth * dh], &.{ a.depth, dh });
+        if (l.vn_init) |o| {
+            try p.floats("message_passing.vn_init", params[o..][0..dh], &.{ 1, dh });
+            try p.floats("message_passing.vn_norm.weight", params[l.vn_norm_w.?..][0..dh], &.{dh});
+            try p.floats("message_passing.vn_mlp.0.weight", params[l.vn_mlp_w1.?..][0 .. dh * dh], &.{ dh, dh });
+            try p.floats("message_passing.vn_mlp.0.bias", params[l.vn_mlp_b1.?..][0..dh], &.{dh});
+            try p.floats("message_passing.vn_mlp.2.weight", params[l.vn_mlp_w2.?..][0 .. dh * dh], &.{ dh, dh });
+            try p.floats("message_passing.vn_mlp.2.bias", params[l.vn_mlp_b2.?..][0..dh], &.{dh});
+            try p.floats("message_passing.vn_to_edge.weight", params[l.vn_to_edge.?..][0 .. dh * dh], &.{ dh, dh });
+        }
+    } else {
+        for (0..a.depth - 1) |s| {
+            try p.floats(try std.fmt.bufPrint(&name_buf, "message_passing.norms.{d}.weight", .{s}), params[l.hop_norm_w[s]..][0..dh], &.{dh});
+            try p.floats(try std.fmt.bufPrint(&name_buf, "message_passing.W_hs.{d}.weight", .{s}), params[l.hop_wh[s]..][0 .. dh * dh], &.{ dh, dh });
+            try p.floats(try std.fmt.bufPrint(&name_buf, "message_passing.W_hs.{d}.bias", .{s}), params[l.hop_bh[s]..][0..dh], &.{dh});
+            try p.floats(try std.fmt.bufPrint(&name_buf, "message_passing.W_0s.{d}.weight", .{s}), params[l.hop_w0[s]..][0 .. dh * dh], &.{ dh, dh });
+        }
+        if (l.vn_init) |o| {
+            try p.floats("message_passing.vn_init", params[o..][0..dh], &.{ 1, dh });
+            for (0..a.depth - 1) |s| {
+                try p.floats(try std.fmt.bufPrint(&name_buf, "message_passing.vn_norms.{d}.weight", .{s}), params[l.vn_norms_w[s]..][0..dh], &.{dh});
+                try p.floats(try std.fmt.bufPrint(&name_buf, "message_passing.vn_mlps.{d}.0.weight", .{s}), params[l.vn_mlps_w1[s]..][0 .. dh * dh], &.{ dh, dh });
+                try p.floats(try std.fmt.bufPrint(&name_buf, "message_passing.vn_mlps.{d}.0.bias", .{s}), params[l.vn_mlps_b1[s]..][0..dh], &.{dh});
+                try p.floats(try std.fmt.bufPrint(&name_buf, "message_passing.vn_mlps.{d}.2.weight", .{s}), params[l.vn_mlps_w2[s]..][0 .. dh * dh], &.{ dh, dh });
+                try p.floats(try std.fmt.bufPrint(&name_buf, "message_passing.vn_mlps.{d}.2.bias", .{s}), params[l.vn_mlps_b2[s]..][0..dh], &.{dh});
+                try p.floats(try std.fmt.bufPrint(&name_buf, "message_passing.vn_to_edges.{d}.weight", .{s}), params[l.vn_to_edges[s]..][0 .. dh * dh], &.{ dh, dh });
+            }
+        }
+        if (l.hop_logits) |o| try p.floats("message_passing.hop_logits", params[o..][0 .. a.depth * dh], &.{ a.depth, dh });
+        if (l.out_norm_w) |o| try p.floats("message_passing.out_norm.weight", params[o..][0..a.mpOutIn()], &.{a.mpOutIn()});
+    }
+    const wo_in = a.mpOutIn();
+    try p.floats("message_passing.W_o.weight", params[l.w_o..][0 .. dh * wo_in], &.{ dh, wo_in });
+    try p.floats("message_passing.W_o.bias", params[l.b_o..][0..dh], &.{dh});
     if (l.prelu) |o| try p.floats("message_passing.tau.weight", params[o..][0..1], &.{1});
     if (a.batch_norm) {
-        try p.floats("bn.weight", params[l.bn_w.?..][0..a.d_h], &.{a.d_h});
-        try p.floats("bn.bias", params[l.bn_b.?..][0..a.d_h], &.{a.d_h});
-        try p.floats("bn.running_mean", m.bn_mean.?, &.{a.d_h});
-        try p.floats("bn.running_var", m.bn_var.?, &.{a.d_h});
+        try p.floats("bn.weight", params[l.bn_w.?..][0..dh], &.{dh});
+        try p.floats("bn.bias", params[l.bn_b.?..][0..dh], &.{dh});
+        try p.floats("bn.running_mean", m.bn_mean.?, &.{dh});
+        try p.floats("bn.running_var", m.bn_var.?, &.{dh});
         const nb = try gpa.alloc(u8, 8);
         try p.owned.append(gpa, nb);
         std.mem.writeInt(i64, nb[0..8], m.bn_batches, .little);
         try p.key("bn.num_batches_tracked");
         try p.tensor(nb, .i64, 1, &.{});
     }
-    var name_buf: [64]u8 = undefined;
     for (l.ffn_w, l.ffn_b, l.ffn_in, l.ffn_out, 0..) |w, b, in, out, k| {
         const sub: usize = if (k == 0) 0 else 2;
         if (k > 0) if (l.prelu) |o| {
@@ -360,6 +434,37 @@ pub fn write(gpa: Allocator, m: Model) ![]u8 {
         try p.floats("predictor.output_transform.scale", m.out_scale.?, &.{ 1, a.n_tasks });
     }
     try p.endDict();
+
+    if (a.aggregation.isLearned()) {
+        try p.key("agg_state_dict");
+        try p.dict();
+        if (l.agg_ln_mean_w) |o| {
+            try p.floats("ln_mean.weight", params[o..][0..dh], &.{dh});
+            try p.floats("ln_mean.bias", params[l.agg_ln_mean_b.?..][0..dh], &.{dh});
+            try p.floats("ln_max.weight", params[l.agg_ln_max_w.?..][0..dh], &.{dh});
+            try p.floats("ln_max.bias", params[l.agg_ln_max_b.?..][0..dh], &.{dh});
+            try p.floats("ln_std.weight", params[l.agg_ln_std_w.?..][0..dh], &.{dh});
+            try p.floats("ln_std.bias", params[l.agg_ln_std_b.?..][0..dh], &.{dh});
+            if (l.agg_ln_sum_w) |so| {
+                try p.floats("ln_sum.weight", params[so..][0..dh], &.{dh});
+                try p.floats("ln_sum.bias", params[l.agg_ln_sum_b.?..][0..dh], &.{dh});
+            }
+        }
+        if (l.agg_gate_w1) |w1| {
+            const d_mid = dh / 2;
+            try p.floats("attn_gate.0.weight", params[w1..][0 .. d_mid * dh], &.{ d_mid, dh });
+            try p.floats("attn_gate.0.bias", params[l.agg_gate_b1.?..][0..d_mid], &.{d_mid});
+            try p.floats("attn_gate.2.weight", params[l.agg_gate_w2.?..][0 .. 4 * d_mid], &.{ 4, d_mid });
+            try p.floats("attn_gate.2.bias", params[l.agg_gate_b2.?..][0..4], &.{4});
+            try p.floats("val_proj.weight", params[l.agg_val_w.?..][0 .. dh * dh], &.{ dh, dh });
+            try p.floats("val_proj.bias", params[l.agg_val_b.?..][0..dh], &.{dh});
+        }
+        if (l.agg_p_logit) |o| try p.floats("p_logit", params[o..][0..dh], &.{dh});
+        const proj_in = a.aggregation.pnaFeatMult() * dh;
+        try p.floats("proj.weight", params[l.agg_proj_w.?..][0 .. dh * proj_in], &.{ dh, proj_in });
+        try p.floats("proj.bias", params[l.agg_proj_b.?..][0..dh], &.{dh});
+        try p.endDict();
+    }
 
     try p.key("output_columns");
     try p.op("](");

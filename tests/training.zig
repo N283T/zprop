@@ -339,3 +339,263 @@ test "written models load and predict what training's evaluation computes, bit f
         }
     }
 }
+
+test "written baby-chemeleon models roundtrip and match net.forward" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const csv = try Csv.read(gpa, arena, data.reg.data);
+    defer for (csv.graphs) |*g| g.deinit(gpa);
+
+    const cases = [_]struct {
+        mp: net.MpType,
+        agg: net.Aggregation,
+        act: net.Activation,
+        depth: usize,
+        bn: bool,
+    }{
+        .{ .mp = .jk_dmpnn, .agg = .pna_log, .act = .{ .leaky_relu = 0.1 }, .depth = 3, .bn = false },
+        .{ .mp = .jk_dmpnn, .agg = .pna_dual_smooth, .act = .silu, .depth = 4, .bn = true },
+        .{ .mp = .vn_dmpnn, .agg = .mean_sum, .act = .gelu, .depth = 3, .bn = false },
+        .{ .mp = .vn_dmpnn, .agg = .pna_sum, .act = .silu, .depth = 3, .bn = false },
+        .{ .mp = .modern_dmpnn, .agg = .pna_dual, .act = .silu, .depth = 3, .bn = false },
+        .{ .mp = .modern_novn, .agg = .pna_dual_balanced, .act = .gelu, .depth = 3, .bn = true },
+        .{ .mp = .modern_dmpnn, .agg = .gated_attn_sum, .act = .silu, .depth = 3, .bn = false },
+        .{ .mp = .jk_dmpnn, .agg = .gem_sum, .act = .relu, .depth = 3, .bn = false },
+    };
+
+    for (cases, 0..) |c, ci| {
+        const arch: net.Arch = .{
+            .d_v = 72,
+            .d_e = 14,
+            .d_h = 12,
+            .depth = c.depth,
+            .mp_type = c.mp,
+            .activation = c.act,
+            .aggregation = c.agg,
+            .batch_norm = c.bn,
+            .ffn_hidden = &.{10},
+            .task = .regression,
+            .n_tasks = csv.t,
+        };
+        var layout = try net.Layout.init(gpa, arch);
+        defer layout.deinit(gpa);
+        const params = try arena.alloc(f32, layout.total);
+        net.initParams(arch, layout, params, 200 + ci);
+        const bn_mean = try arena.alloc(f32, arch.d_h);
+        const bn_var = try arena.alloc(f32, arch.d_h);
+        for (bn_mean, bn_var, 0..) |*m, *v, k| {
+            m.* = 0.02 * @as(f32, @floatFromInt(k));
+            v.* = 1.0 + 0.03 * @as(f32, @floatFromInt(k));
+        }
+        const t = arch.n_tasks;
+        const mean = try arena.alloc(f32, t);
+        const scale = try arena.alloc(f32, t);
+        @memset(mean, 0.25);
+        @memset(scale, 1.5);
+        const tw = try arena.alloc(f32, t);
+        @memset(tw, 1);
+        const names = try arena.alloc([]const u8, t);
+        for (names) |*n| n.* = "y";
+
+        const file = try zp.writer.write(gpa, .{
+            .arch = arch,
+            .layout = layout,
+            .params = params,
+            .bn_mean = if (arch.batch_norm) bn_mean else null,
+            .bn_var = if (arch.batch_norm) bn_var else null,
+            .bn_batches = 2,
+            .task_weights = tw,
+            .out_mean = mean,
+            .out_scale = scale,
+            .output_columns = names,
+            .warmup_epochs = 1,
+            .init_lr = 1e-4,
+            .max_lr = 1e-3,
+            .final_lr = 1e-4,
+        });
+        defer gpa.free(file);
+
+        var diag: zp.model.Diagnostic = .{};
+        var m = zp.model.load(gpa, file, .{}, &diag) catch |err| {
+            std.debug.print("case {d}: {s}\n", .{ ci, diag.message() });
+            return err;
+        };
+        defer m.deinit();
+
+        var bg = featurize.BatchGraph.init(72, 14);
+        defer bg.deinit(gpa);
+        for (csv.graphs) |*g| try bg.append(gpa, g);
+        var index: net.GraphIndex = .{};
+        defer index.deinit(gpa);
+        try index.build(gpa, bg.n_mols, bg.batch.items, bg.src.items, bg.dst.items);
+        const graph = index.graph(bg.n_mols, bg.V.items, bg.E.items, bg.src.items, bg.dst.items, bg.rev.items);
+        var cache = try net.Cache(f32).init(gpa, arch, 1);
+        defer cache.deinit();
+        const the_net: net.Net(f32) = .{ .arch = arch, .layout = layout, .team = null };
+        var bn: net.BnState(f32) = .{ .mean = bn_mean, .variance = bn_var };
+        const out = try the_net.forward(params, &bn, graph, &cache, .{ .mode = .eval });
+        const preds = try arena.alloc(f32, bg.n_mols * m.outputSize());
+        var ws: zp.model.Workspace = .{};
+        defer ws.deinit(gpa);
+        try zp.model.predict(&m, gpa, &ws, &bg, preds);
+        for (out, preds, 0..) |z, p, i| {
+            try testing.expectApproxEqAbs(z * scale[i % t] + mean[i % t], p, 1e-5);
+        }
+    }
+}
+
+test "load and fingerprint real baby-chemeleon checkpoints if present on disk" {
+    const gpa = testing.allocator;
+    const paths = [_]struct {
+        path: []const u8,
+        d_h: usize,
+        mp: net.MpType,
+    }{
+        .{ .path = "/home/nagaet/ghq/github.com/N283T/baby-chemeleon/runs/distill-omni-v3-jkpna512-s2026/export/mp.pt", .d_h = 512, .mp = .jk_dmpnn },
+        .{ .path = "/home/nagaet/ghq/github.com/N283T/baby-chemeleon/runs/exp_niche_and_featcal/Curated5_TA_0.20/mp.pt", .d_h = 1024, .mp = .jk_dmpnn },
+        .{ .path = "/home/nagaet/ghq/github.com/N283T/baby-chemeleon/data/benchmarks/chemeleon_mp.pt", .d_h = 2048, .mp = .dmpnn },
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const csv = try Csv.read(gpa, arena_state.allocator(), data.reg.data);
+    defer for (csv.graphs) |*g| g.deinit(gpa);
+    for (paths) |p| {
+        const bytes = std.Io.Dir.cwd().readFileAlloc(testing.io, p.path, gpa, .unlimited) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        defer gpa.free(bytes);
+        var diag: zp.model.Diagnostic = .{};
+        var m = zp.model.load(gpa, bytes, .{}, &diag) catch |err| {
+            std.debug.print("failed to load {s}: {s}\n", .{ p.path, diag.message() });
+            return err;
+        };
+        defer m.deinit();
+        try testing.expect(m.is_encoder_only);
+        try testing.expectEqual(p.d_h, m.d_h);
+        try testing.expectEqual(p.mp, m.mp_type);
+        try testing.expectEqual(p.d_h, m.encodingSize(-1));
+
+        var bg = featurize.BatchGraph.init(72, 14);
+        defer bg.deinit(gpa);
+        try bg.append(gpa, &csv.graphs[0]);
+        var ws: zp.model.Workspace = .{};
+        defer ws.deinit(gpa);
+        const fp = try gpa.alloc(f32, m.encodingSize(-1));
+        defer gpa.free(fp);
+        try zp.model.encode(&m, gpa, &ws, &bg, -1, fp);
+        for (fp) |v| try testing.expect(std.math.isFinite(v));
+    }
+}
+
+test "copyFoundationWeights and train.Settings.foundation transfer encoder + readout weights while keeping FFN fresh" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const csv = try Csv.read(gpa, arena, data.reg.data);
+    defer for (csv.graphs) |*g| g.deinit(gpa);
+    const ds: train.Dataset = .{ .graphs = csv.graphs, .y = csv.y, .w = csv.w, .t = csv.t };
+
+    const arch: net.Arch = .{
+        .d_v = 72,
+        .d_e = 14,
+        .d_h = 16,
+        .depth = 3,
+        .mp_type = .modern_dmpnn,
+        .activation = .silu,
+        .aggregation = .pna_dual_balanced,
+        .ffn_hidden = &.{16},
+        .task = .regression,
+        .n_tasks = 1,
+    };
+    var layout = try net.Layout.init(gpa, arch);
+    defer layout.deinit(gpa);
+    const src_params = try gpa.alloc(f32, layout.total);
+    defer gpa.free(src_params);
+    net.initParams(arch, layout, src_params, 42);
+    const tw = [_]f32{1};
+    const mean = [_]f32{0.0};
+    const scale = [_]f32{1.0};
+    const cols = [_][]const u8{"y"};
+    const file = try zp.writer.write(gpa, .{
+        .arch = arch,
+        .layout = layout,
+        .params = src_params,
+        .bn_mean = null,
+        .bn_var = null,
+        .bn_batches = 0,
+        .task_weights = &tw,
+        .out_mean = &mean,
+        .out_scale = &scale,
+        .output_columns = &cols,
+        .warmup_epochs = 1,
+        .init_lr = 1e-4,
+        .max_lr = 1e-3,
+        .final_lr = 1e-4,
+    });
+    defer gpa.free(file);
+
+    var diag: zp.model.Diagnostic = .{};
+    var fm = try zp.model.load(gpa, file, .{}, &diag);
+    defer fm.deinit();
+
+    const ft_params = try gpa.alloc(f32, layout.total);
+    defer gpa.free(ft_params);
+    const fresh = try gpa.alloc(f32, layout.total);
+    defer gpa.free(fresh);
+    net.initParams(arch, layout, fresh, 99);
+    @memcpy(ft_params, fresh);
+    train.copyFoundationWeights(arch, layout, ft_params, &fm);
+
+    // Encoder and learned readout parameters match src_params bit-for-bit.
+    const ffn_start = layout.ffn_w[0];
+    try testing.expectEqualSlices(f32, src_params[0..ffn_start], ft_params[0..ffn_start]);
+    // FFN parameters remain untouched (match fresh initParams seed 99).
+    try testing.expectEqualSlices(f32, fresh[ffn_start..], ft_params[ffn_start..]);
+
+    // Net forward fingerprint (at z_out, checking end-to-end training with foundation) works cleanly.
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const team = try zp.team.Team.init(gpa, threaded.io(), 2);
+    defer team.deinit();
+    var log_buf: [256]u8 = undefined;
+    var discard: std.Io.Writer.Discarding = .init(&log_buf);
+    const n_rows = ds.graphs.len;
+    const rows = try arena.alloc(u32, n_rows);
+    for (rows, 0..) |*x, i| x.* = @intCast(i);
+    const n_tr = n_rows - 4;
+    const sets: train.Sets = .{
+        .train = rows[0..n_tr],
+        .val = rows[n_tr .. n_tr + 2],
+        .@"test" = rows[n_tr + 2 ..],
+    };
+    const settings: train.Settings = .{
+        .arch = arch,
+        .epochs = 2,
+        .warmup_epochs = 1,
+        .batch_size = 6,
+        .metrics = &.{.mse},
+        .pytorch_seed = 99,
+        .task_weights = &tw,
+        .output_columns = &cols,
+        .foundation = &fm,
+    };
+    var rep = try train.Replicate.init(.{ .gpa = gpa, .arena = arena, .team = team, .log = &discard.writer, .quiet = true }, &ds, sets, &settings, 0);
+    const res = try rep.trainModel(0);
+
+    var reloaded = try zp.model.load(gpa, res.file, .{}, &diag);
+    defer reloaded.deinit();
+    try testing.expectEqual(net.MpType.modern_dmpnn, reloaded.mp_type);
+    var bg = featurize.BatchGraph.init(72, 14);
+    defer bg.deinit(gpa);
+    for (sets.@"test") |r_idx| try bg.append(gpa, &ds.graphs[r_idx]);
+    var ws: zp.model.Workspace = .{};
+    defer ws.deinit(gpa);
+    const out = try gpa.alloc(f32, res.test_preds.len);
+    defer gpa.free(out);
+    try zp.model.predict(&reloaded, gpa, &ws, &bg, out);
+    try testing.expectEqualSlices(f32, res.test_preds, out);
+}

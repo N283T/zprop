@@ -28,14 +28,31 @@
 //!   run of any length keeps a bounded number of Objective-C objects.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const metal = @import("metal.zig");
+const cuda = @import("cuda.zig");
+const types = @import("gpu_types.zig");
 const profile = @import("profile.zig");
 
-pub const Buffer = metal.Buffer;
-pub const Diag = metal.Diag;
+pub const Backend = enum { auto, metal, cuda };
 
-pub const source: [:0]const u8 = @embedFile("shaders/common.metal") ++ "\n" ++ @embedFile("shaders/gemm.metal") ++ "\n" ++ @embedFile("shaders/kernels.metal");
+const impl = if (metal.enabled) metal else cuda;
+pub const enabled = metal.enabled or cuda.enabled;
+
+pub const Error = types.Error;
+pub const Precision = types.Precision;
+pub const isUnavailable = types.isUnavailable;
+pub const Buffer = impl.Buffer;
+pub const HostBuffer = impl.HostBuffer;
+pub const Diag = types.Diag;
+
+pub fn residentBytes() u64 {
+    return if (comptime metal.enabled) metal.residentBytes() else cuda.residentBytes();
+}
+
+pub const source: [:0]const u8 = @embedFile("shaders/common.metal") ++ "\n" ++ @embedFile("shaders/gemm.metal") ++ "\n" ++ @embedFile("shaders/kernels.metal") ++ "\n" ++ @embedFile("shaders/kernels_arch.metal");
+pub const cuda_source: [:0]const u8 = @embedFile("shaders/common.cu") ++ "\n" ++ @embedFile("shaders/gemm.cu") ++ "\n" ++ @embedFile("shaders/kernels.cu") ++ "\n" ++ @embedFile("shaders/kernels_arch.cu");
 
 /// The shaders' `Act`: an activation with an optional residual, dropout and
 /// write-back of the pre-activation (`act_fwd`, and the products'
@@ -96,6 +113,35 @@ pub const Kernel = enum {
     adam,
     attentive_weights,
     attentive_sum,
+    add_vec,
+    scatter_add_idx,
+    atom_mol_mean_add,
+    edge_to_mol_sum,
+    concat_mp_out,
+    split_mp_out,
+    rmsnorm_fwd,
+    rmsnorm_bwd_dx,
+    rmsnorm_bwd_dw_parts,
+    reduce_dw_chunks,
+    layernorm_fwd,
+    layernorm_bwd_dx,
+    layernorm_bwd_dg_db_parts,
+    hop_softmax_fwd,
+    hop_softmax_bwd,
+    jk_combine_fwd,
+    jk_combine_bwd_dhop_parts,
+    jk_atoms_bwd,
+    pna_stats_fwd,
+    pna_asinh_fwd,
+    pna_asinh_bwd,
+    pna_pack_fwd,
+    pna_unpack_bwd,
+    pna_atoms_bwd,
+    gated_attn_pool_fwd,
+    gated_attn_val_bwd,
+    gated_attn_scores_bwd,
+    gem_pool_fwd,
+    gem_pool_bwd,
 };
 
 /// The threads per threadgroup each kernel is dispatched with (the
@@ -107,27 +153,34 @@ pub fn threadsOf(k: Kernel) usize {
     return switch (k) {
         .gemm_nn, .gemm_nt, .gemm_tn, .gemm_tt => 128,
         .colsum => 32 * 16,
-        .sum_partials, .max_abs_partials => 256,
+        .sum_partials, .max_abs_partials, .rmsnorm_fwd, .rmsnorm_bwd_dx, .layernorm_fwd, .layernorm_bwd_dx => 256,
         // `dispatch2` grids: 32 x 8.
-        .gemm_reduce, .gather_rows, .build_x, .concat_rows, .undirected_avg, .gather_sum, .edge_diff, .aggregate_fwd, .aggregate_bwd, .bn_eval, .attentive_sum => 32 * 8,
+        .gemm_reduce, .gather_rows, .build_x, .concat_rows, .undirected_avg, .gather_sum, .edge_diff, .aggregate_fwd, .aggregate_bwd, .bn_eval, .attentive_sum,
+        .scatter_add_idx, .atom_mol_mean_add, .edge_to_mol_sum, .concat_mp_out, .split_mp_out,
+        .rmsnorm_bwd_dw_parts, .layernorm_bwd_dg_db_parts,
+        .jk_combine_fwd, .jk_combine_bwd_dhop_parts, .jk_atoms_bwd,
+        .pna_stats_fwd, .pna_pack_fwd, .pna_unpack_bwd, .pna_atoms_bwd,
+        .gated_attn_pool_fwd, .gated_attn_val_bwd, .gated_attn_scores_bwd,
+        .gem_pool_fwd, .gem_pool_bwd,
+        => 32 * 8,
         else => 1,
     };
 }
 
 pub const Context = struct {
     gpa: Allocator,
-    dev: metal.Device,
+    dev: impl.Device,
     diag: Diag = .{},
-    pipelines: [n_kernels]metal.Pipeline = undefined,
+    pipelines: [n_kernels]impl.Pipeline = undefined,
     /// Committed command buffers not yet waited for, oldest first, with
     /// their sequence numbers (1, 2, ...).
     inflight: std.ArrayList(InFlight) = .empty,
     retired: std.ArrayList(Buffer) = .empty,
     /// Split-K partial products.
     split_ws: ?Buffer = null,
-    cb: ?metal.CommandBuffer = null,
-    enc: ?metal.Encoder = null,
-    pool: ?metal.AutoreleasePool = null,
+    cb: ?impl.CommandBuffer = null,
+    enc: ?impl.Encoder = null,
+    pool: ?impl.AutoreleasePool = null,
     prof: ?*profile.Profile = null,
     /// GPU seconds of the command buffers waited for (`--profile`).
     gpu_seconds: f64 = 0,
@@ -141,16 +194,41 @@ pub const Context = struct {
     /// A failure while encoding (kernel-time mode commits inside
     /// dispatches, which return nothing): encoding stops (every dispatch
     /// is then a no-op) and the next `commit` returns it.
-    failed: ?metal.Error = null,
+    failed: ?Error = null,
     kernel_counts: ?[]u64 = null,
+    precision: Precision = .fp32,
+    cuda_gemm: if (cuda.enabled) CudaGemms else void = if (cuda.enabled) undefined else {},
 
     const n_kernels = std.enums.values(Kernel).len;
+    const CudaGemms = struct {
+        fp32_128: [4]impl.Pipeline,
+        tf32_128: [4]impl.Pipeline,
+        tf32_64: [4]impl.Pipeline,
+        bf16_128: [4]impl.Pipeline,
+        bf16_64: [4]impl.Pipeline,
+    };
 
-    const InFlight = struct { cb: metal.CommandBuffer, seq: u64, kernel: ?Kernel = null };
+    const InFlight = struct { cb: impl.CommandBuffer, seq: u64, kernel: ?Kernel = null };
 
     /// Opens the GPU and compiles the kernels. On failure `diag` says why.
-    pub fn init(gpa: Allocator, diag: *Diag) metal.Error!*Context {
-        const dev = try metal.Device.open(source, diag);
+    pub fn init(gpa: Allocator, diag: *Diag) Error!*Context {
+        return initWith(gpa, .auto, diag);
+    }
+
+    pub fn initWith(gpa: Allocator, want: Backend, diag: *Diag) Error!*Context {
+        switch (want) {
+            .metal => if (comptime !metal.enabled) {
+                diag.set("Metal is only available on Apple silicon Macs (aarch64 macOS); this build is for {t}-{t}", .{ builtin.cpu.arch, builtin.os.tag });
+                return error.MetalUnavailable;
+            },
+            .cuda => if (comptime !cuda.enabled) {
+                diag.set("CUDA is only available on GNU Linux builds; this build is for {t}-{t}", .{ builtin.cpu.arch, builtin.os.tag });
+                return error.CudaUnavailable;
+            },
+            .auto => {},
+        }
+        const src = if (comptime metal.enabled) source else cuda_source;
+        const dev = try impl.Device.open(gpa, src, diag);
         const self = gpa.create(Context) catch {
             var d = dev;
             d.deinit();
@@ -160,7 +238,7 @@ pub const Context = struct {
         self.* = .{ .gpa = gpa, .dev = dev };
         var built: usize = 0;
         errdefer {
-            for (self.pipelines[0..built]) |p| metal.release(p.obj);
+            for (self.pipelines[0..built]) |p| p.deinit();
             self.dev.deinit();
             gpa.destroy(self);
         }
@@ -173,15 +251,36 @@ pub const Context = struct {
                 return error.PipelineFailed;
             }
         }
-        if (metal.enabled and std.c.getenv("ZPROP_GPU_KERNEL_TIMES") != null) {
-            self.kernel_times = gpa.alloc(f64, n_kernels) catch null;
-            self.kernel_counts = gpa.alloc(u64, n_kernels) catch null;
-            if (self.kernel_times == null or self.kernel_counts == null) {
-                self.kernel_times = null;
-                self.kernel_counts = null;
-            } else {
-                @memset(self.kernel_times.?, 0);
-                @memset(self.kernel_counts.?, 0);
+        if (cuda.enabled) {
+            const specs = .{
+                .{ "fp32_128", .{ "gemm_nn_128", "gemm_nt_128", "gemm_tn_128", "gemm_tt_128" }, 256 },
+                .{ "tf32_128", .{ "gemm_nn_tf32", "gemm_nt_tf32", "gemm_tn_tf32", "gemm_tt_tf32" }, 256 },
+                .{ "tf32_64", .{ "gemm_nn_tf32_64", "gemm_nt_tf32_64", "gemm_tn_tf32_64", "gemm_tt_tf32_64" }, 128 },
+                .{ "bf16_128", .{ "gemm_nn_bf16", "gemm_nt_bf16", "gemm_tn_bf16", "gemm_tt_bf16" }, 256 },
+                .{ "bf16_64", .{ "gemm_nn_bf16_64", "gemm_nt_bf16_64", "gemm_tn_bf16_64", "gemm_tt_bf16_64" }, 128 },
+            };
+            inline for (specs) |spec| {
+                inline for (spec[1], 0..) |kname, j| {
+                    const pipe = try self.dev.pipeline(kname, diag);
+                    if (pipe.max_threads < spec[2]) {
+                        diag.set("the GPU allows at most {d} threads per threadgroup for kernel '{s}', which needs {d}", .{ pipe.max_threads, kname, spec[2] });
+                        return error.PipelineFailed;
+                    }
+                    @field(self.cuda_gemm, spec[0])[j] = pipe;
+                }
+            }
+        }
+        if (comptime builtin.link_libc) {
+            if (enabled and std.c.getenv("ZPROP_GPU_KERNEL_TIMES") != null) {
+                self.kernel_times = gpa.alloc(f64, n_kernels) catch null;
+                self.kernel_counts = gpa.alloc(u64, n_kernels) catch null;
+                if (self.kernel_times == null or self.kernel_counts == null) {
+                    self.kernel_times = null;
+                    self.kernel_counts = null;
+                } else {
+                    @memset(self.kernel_times.?, 0);
+                    @memset(self.kernel_counts.?, 0);
+                }
             }
         }
         return self;
@@ -191,8 +290,9 @@ pub const Context = struct {
     /// (encoding interrupted by an error): its encoder is ended (Metal
     /// requires it); nothing it encoded ever runs.
     pub fn abandon(self: *Context) void {
-        if (self.enc) |e| e.end();
+        if (self.enc) |*e| e.end();
         self.enc = null;
+        if (self.cb) |cb| cb.abandon();
         self.cb = null;
         if (self.pool) |p| p.pop();
         self.pool = null;
@@ -206,19 +306,27 @@ pub const Context = struct {
         for (self.retired.items) |b| b.deinit();
         self.retired.deinit(self.gpa);
         if (self.split_ws) |b| b.deinit();
-        for (self.pipelines) |p| metal.release(p.obj);
+        for (self.pipelines) |p| p.deinit();
         if (self.kernel_times) |x| self.gpa.free(x);
         if (self.kernel_counts) |x| self.gpa.free(x);
         self.dev.deinit();
         self.gpa.destroy(self);
     }
 
-    pub fn pipeline(self: *const Context, k: Kernel) metal.Pipeline {
+    pub fn pipeline(self: *const Context, k: Kernel) impl.Pipeline {
         return self.pipelines[@backingInt(k)];
     }
 
-    /// A zeroed shared buffer of `n` elements of `T`.
-    pub fn buffer(self: *Context, comptime T: type, n: usize) metal.Error!Buffer {
+    pub fn setPrecision(self: *Context, p: Precision) Error!void {
+        if (p != .fp32 and !self.dev.hasTensorCores()) {
+            self.diag.set("--precision {t} requires an NVIDIA GPU with Tensor Cores (Compute Capability >= 8.0)", .{p});
+            return error.UnsupportedPrecision;
+        }
+        self.precision = p;
+    }
+
+    /// A zeroed shared/device buffer of `n` elements of `T`.
+    pub fn buffer(self: *Context, comptime T: type, n: usize) Error!Buffer {
         const bytes = std.math.mul(usize, n, @sizeOf(T)) catch {
             self.diag.set("a GPU buffer of {d} elements is too large", .{n});
             return error.GpuOutOfMemory;
@@ -226,12 +334,41 @@ pub const Context = struct {
         return self.dev.buffer(bytes, &self.diag);
     }
 
+    pub fn hostBuffer(self: *Context, len_bytes: usize) Error!HostBuffer {
+        return self.dev.hostBuffer(len_bytes, &self.diag);
+    }
+
+    pub fn markUploadReady(self: *Context) Error!void {
+        try self.dev.markUploadReady(&self.diag);
+    }
+
+    pub fn writeBuf(self: *Context, comptime T: type, dst: Buffer, off_elems: usize, src: []const T) Error!void {
+        try self.dev.writeBufAsync(dst, off_elems * @sizeOf(T), std.mem.sliceAsBytes(src), &self.diag);
+        try self.dev.syncUploads(&self.diag);
+    }
+
+    pub fn writeBufAsync(self: *Context, comptime T: type, dst: Buffer, off_elems: usize, src: []const T) Error!void {
+        try self.dev.writeBufAsync(dst, off_elems * @sizeOf(T), std.mem.sliceAsBytes(src), &self.diag);
+    }
+
+    pub fn syncUploads(self: *Context) Error!void {
+        try self.dev.syncUploads(&self.diag);
+    }
+
+    pub fn readBuf(self: *Context, comptime T: type, dst: []T, src: Buffer, off_elems: usize) Error!void {
+        try self.dev.readBuf(std.mem.sliceAsBytes(dst), src, off_elems * @sizeOf(T), &self.diag);
+    }
+
+    pub fn zeroBuf(self: *Context, comptime T: type, dst: Buffer, off_elems: usize, count: usize) Error!void {
+        try self.dev.zeroBuf(dst, off_elems * @sizeOf(T), count * @sizeOf(T), &self.diag);
+    }
+
     /// A buffer of at least `n` elements of `T` in `slot` (allocating
     /// `n + extra`): the old one, which work in flight or the open command
     /// buffer may still use, is kept until the next `drain`. Room for it is
     /// reserved before anything is allocated, so on any error the old buffer
     /// stays in `slot`, alive.
-    pub fn replaceBuffer(self: *Context, slot: *?Buffer, comptime T: type, n: usize, extra: usize) metal.Error!Buffer {
+    pub fn replaceBuffer(self: *Context, slot: *?Buffer, comptime T: type, n: usize, extra: usize) Error!Buffer {
         if (slot.*) |b| if (b.len >= n * @sizeOf(T)) return b;
         self.retired.ensureUnusedCapacity(self.gpa, 1) catch {
             self.diag.set("out of memory", .{});
@@ -245,41 +382,43 @@ pub const Context = struct {
 
     // --- command buffers -------------------------------------------------
 
-    pub fn begin(self: *Context) metal.Error!void {
+    pub fn begin(self: *Context) Error!void {
         std.debug.assert(self.cb == null);
-        self.pool = metal.AutoreleasePool.push();
+        self.pool = impl.AutoreleasePool.push();
         errdefer {
             self.pool.?.pop();
             self.pool = null;
         }
-        const cb = try self.dev.commandBuffer(&self.diag);
-        self.enc = try cb.encoder(&self.diag);
+        const timed = self.prof != null or self.kernel_times != null;
+        const cb = try self.dev.commandBuffer(timed, &self.diag);
+        errdefer cb.abandon();
+        self.enc = try cb.encoder(&self.failed, &self.diag);
         self.cb = cb;
         self.flops = 0;
     }
 
-    /// Products per command buffer: about 35 ms of an M4's GPU. A long
-    /// command buffer risks the system's GPU watchdog (and holds the GPU
-    /// from the display); splitting costs one commit per 35 ms and changes
-    /// nothing else (command buffers run in commit order).
-    pub const split_flops: f64 = 1e11;
+    /// Products per command buffer: about 35 ms of an M4's GPU (higher on
+    /// fast discrete GPUs to amortize command buffer overhead). A long
+    /// command buffer risks the system's GPU watchdog; splitting costs one
+    /// commit per chunk and changes nothing else.
+    pub const split_flops: f64 = if (cuda.enabled) 2e12 else 1e11;
 
     /// Commits the current command buffer and begins the next one when it
     /// holds `split_flops` of work. Only between dispatches (every dispatch
     /// sets all of its arguments itself).
-    pub fn maybeSplit(self: *Context) metal.Error!void {
+    pub fn maybeSplit(self: *Context) Error!void {
         if (self.flops < split_flops) return;
         try self.commit();
         try self.begin();
     }
 
-    pub fn encoder(self: *Context) metal.Encoder {
-        return self.enc.?;
+    pub fn encoder(self: *Context) *impl.Encoder {
+        return &self.enc.?;
     }
 
     /// Ends the encoding and commits; the command buffer stays in
     /// `inflight` (retained) until waited for.
-    pub fn commit(self: *Context) metal.Error!void {
+    pub fn commit(self: *Context) Error!void {
         // A failure recorded while encoding (`dispatched`): the work since
         // is dropped and the failure reported here.
         if (self.failed) |err| {
@@ -309,13 +448,13 @@ pub const Context = struct {
 
     /// Waits until at most `keep` command buffers are in flight (oldest
     /// first), checking each one's status.
-    pub fn waitFor(self: *Context, keep: usize) metal.Error!void {
+    pub fn waitFor(self: *Context, keep: usize) Error!void {
         const t0 = profile.start(self.prof);
         defer profile.stop(self.prof, .gpu_wait, t0);
         while (self.inflight.items.len > keep) try self.waitOldest();
     }
 
-    fn waitOldest(self: *Context) metal.Error!void {
+    fn waitOldest(self: *Context) Error!void {
         const f = self.inflight.orderedRemove(0);
         defer f.cb.releaseIt();
         try f.cb.wait(&self.diag);
@@ -333,7 +472,7 @@ pub const Context = struct {
 
     /// Waits until command buffer `seq` and every earlier one have
     /// completed (and were checked).
-    pub fn waitSeq(self: *Context, seq: u64) metal.Error!void {
+    pub fn waitSeq(self: *Context, seq: u64) Error!void {
         const t0 = profile.start(self.prof);
         defer profile.stop(self.prof, .gpu_wait, t0);
         while (self.inflight.items.len > 0 and self.inflight.items[0].seq <= seq) try self.waitOldest();
@@ -348,9 +487,9 @@ pub const Context = struct {
     /// one has failed: the first failure is returned once none is left
     /// running), then releases the retired buffers. Not with a command
     /// buffer open (see `abandon`).
-    pub fn drain(self: *Context) metal.Error!void {
+    pub fn drain(self: *Context) Error!void {
         std.debug.assert(self.cb == null);
-        var first: ?metal.Error = null;
+        var first: ?Error = null;
         while (self.inflight.items.len > 0) {
             self.waitOldest() catch |err| {
                 if (first == null) first = err;
@@ -366,7 +505,7 @@ pub const Context = struct {
     /// One thread per element of `n` (1D grid).
     pub fn dispatch1(self: *Context, k: Kernel, n: usize) void {
         if (n == 0) return;
-        const e = self.enc orelse return;
+        const e = if (self.enc) |*x| x else return;
         const p = self.pipeline(k);
         e.setPipeline(p);
         e.dispatchThreads(.{ .width = n }, .{ .width = @min(256, p.max_threads) });
@@ -377,26 +516,26 @@ pub const Context = struct {
     pub fn dispatch2(self: *Context, k: Kernel, w: usize, h: usize, tw: usize, th: usize) void {
         if (w == 0 or h == 0) return;
         std.debug.assert(tw * th <= threadsOf(k));
-        const e = self.enc orelse return;
+        const e = if (self.enc) |*x| x else return;
         e.setPipeline(self.pipeline(k));
         e.dispatchThreads(.{ .width = w, .height = h }, .{ .width = tw, .height = th });
         self.dispatched(k);
     }
 
     /// `groups` threadgroups of `tw x th` threads.
-    pub fn dispatchGroups2(self: *Context, k: Kernel, groups: metal.Size, tw: usize, th: usize) void {
+    pub fn dispatchGroups2(self: *Context, k: Kernel, groups: types.Size, tw: usize, th: usize) void {
         std.debug.assert(tw * th <= threadsOf(k));
-        const e = self.enc orelse return;
+        const e = if (self.enc) |*x| x else return;
         e.setPipeline(self.pipeline(k));
         e.dispatchGroups(groups, .{ .width = tw, .height = th });
         self.dispatched(k);
     }
 
     /// `groups` threadgroups of `threads` threads.
-    pub fn dispatchGroups(self: *Context, k: Kernel, groups: metal.Size, threads: usize) void {
+    pub fn dispatchGroups(self: *Context, k: Kernel, groups: types.Size, threads: usize) void {
         std.debug.assert(threads <= threadsOf(k));
         if (groups.width == 0 or groups.height == 0 or groups.depth == 0) return;
-        const e = self.enc orelse return;
+        const e = if (self.enc) |*x| x else return;
         e.setPipeline(self.pipeline(k));
         e.dispatchGroups(groups, .{ .width = threads });
         self.dispatched(k);
@@ -433,12 +572,12 @@ pub const Context = struct {
     }
 
     pub fn setBuf(self: *Context, b: Buffer, offset_bytes: usize, index: usize) void {
-        const e = self.enc orelse return;
+        const e = if (self.enc) |*x| x else return;
         e.setBuffer(b, offset_bytes, index);
     }
 
     pub fn setVal(self: *Context, v: anytype, index: usize) void {
-        const e = self.enc orelse return;
+        const e = if (self.enc) |*x| x else return;
         e.setBytes(std.mem.asBytes(&v), index);
     }
 
@@ -463,14 +602,14 @@ pub const Context = struct {
     /// view into a GPU buffer (`Mat`). Products whose C has too few tiles to
     /// fill the GPU are split along k (`splits` partial products, summed in
     /// split order by `gemm_reduce`).
-    pub fn gemm(self: *Context, c: Mat, a: Mat, b: Mat, start: GemmInit, bias: ?Vec) metal.Error!void {
+    pub fn gemm(self: *Context, c: Mat, a: Mat, b: Mat, start: GemmInit, bias: ?Vec) Error!void {
         return self.gemmFull(c, a, b, start, bias, true, null);
     }
 
     /// `gemm` and then the activation `ep` of the result, in one pass when
     /// the product is not split (as `act_fwd` over C otherwise). C must be
     /// a whole matrix (`ld` = its width), offset 0.
-    pub fn gemmAct(self: *Context, c: Mat, a: Mat, b: Mat, start: GemmInit, bias: ?Vec, allow_split: bool, ep: Epilogue) metal.Error!void {
+    pub fn gemmAct(self: *Context, c: Mat, a: Mat, b: Mat, start: GemmInit, bias: ?Vec, allow_split: bool, ep: Epilogue) Error!void {
         std.debug.assert(c.off == 0 and c.ld == c.cols);
         return self.gemmFull(c, a, b, start, bias, allow_split, ep);
     }
@@ -480,11 +619,11 @@ pub const Context = struct {
     /// C or zero (the CPU's arithmetic), whatever the shape: a row's result
     /// then does not depend on the other rows (inference uses this, so that
     /// a molecule's prediction does not depend on its batch).
-    pub fn gemmSplit(self: *Context, c: Mat, a: Mat, b: Mat, start: GemmInit, bias: ?Vec, allow_split: bool) metal.Error!void {
+    pub fn gemmSplit(self: *Context, c: Mat, a: Mat, b: Mat, start: GemmInit, bias: ?Vec, allow_split: bool) Error!void {
         return self.gemmFull(c, a, b, start, bias, allow_split, null);
     }
 
-    fn gemmFull(self: *Context, c: Mat, a: Mat, b: Mat, start: GemmInit, bias: ?Vec, allow_split: bool, ep: ?Epilogue) metal.Error!void {
+    fn gemmFull(self: *Context, c: Mat, a: Mat, b: Mat, start: GemmInit, bias: ?Vec, allow_split: bool, ep: ?Epilogue) Error!void {
         std.debug.assert(a.cols == b.rows and c.rows == a.rows and c.cols == b.cols and !c.trans);
         std.debug.assert((start == .bias) == (bias != null));
         const M = c.rows;
@@ -492,18 +631,58 @@ pub const Context = struct {
         const K = a.cols;
         if (M == 0 or N == 0) return;
         try checkU32(self, &.{ M, N, K, a.ld, b.ld, c.ld });
-        const bm = 64;
-        const bn = 64;
+        const op_idx: usize = (@as(usize, @intFromBool(a.trans)) << 1) | @as(usize, @intFromBool(b.trans));
+        const kernel: Kernel = @enumFromInt(@backingInt(Kernel.gemm_nn) + op_idx);
+        var bm: usize = 64;
+        var bn: usize = 64;
+        var threads: usize = 128;
+        var pipe = self.pipeline(kernel);
+        if (cuda.enabled) {
+            const sm = self.dev.smCount();
+            const tiles128 = ((M + 127) / 128) * ((N + 127) / 128);
+            switch (self.precision) {
+                .fp32 => if (M >= 512 and N >= 512 and tiles128 >= sm * 2) {
+                    bm = 128;
+                    bn = 128;
+                    threads = 256;
+                    pipe = self.cuda_gemm.fp32_128[op_idx];
+                },
+                .tf32 => if (M >= 16 and N >= 16 and K >= 16) {
+                    if (tiles128 >= sm) {
+                        bm = 128;
+                        bn = 128;
+                        threads = 256;
+                        pipe = self.cuda_gemm.tf32_128[op_idx];
+                    } else {
+                        pipe = self.cuda_gemm.tf32_64[op_idx];
+                    }
+                },
+                .bf16 => if (M >= 16 and N >= 16 and K >= 16) {
+                    if (tiles128 >= sm) {
+                        bm = 128;
+                        bn = 128;
+                        threads = 256;
+                        pipe = self.cuda_gemm.bf16_128[op_idx];
+                    } else {
+                        pipe = self.cuda_gemm.bf16_64[op_idx];
+                    }
+                },
+            }
+        }
         const tiles = ((M + bm - 1) / bm) * ((N + bn - 1) / bn);
-        // Split along k when C has few tiles and k is long enough: about
-        // 40 threadgroups in all, at least 128 k per split.
+        // Split along k only when C has few tiles and k is long enough to
+        // amortize the gemm_reduce pass (never split K < 512 or tiny
+        // 2x splits that break a fused activation epilogue).
+        const target_blocks = self.dev.smCount() * 2;
         var splits: usize = 1;
-        if (allow_split and tiles < 32 and K >= 256) {
-            splits = @min((40 + tiles - 1) / tiles, K / 128);
+        if (allow_split and tiles < (target_blocks * 4) / 5 and K >= 512) {
+            const max_splits = @min(K / 256, if (K >= 8192) @as(usize, 32) else @as(usize, 16));
+            splits = @min((target_blocks + tiles - 1) / tiles, max_splits);
+            if (ep != null and (K < 1024 or splits < 4)) splits = 1;
             splits = @max(splits, 1);
         }
         if (K == 0) splits = 1;
-        const k_per = if (K == 0) 0 else std.mem.alignForward(usize, (K + splits - 1) / splits, 16);
+        const k_per = if (K == 0) 0 else std.mem.alignForward(usize, (K + splits - 1) / splits, 32);
         if (k_per > 0) splits = (K + k_per - 1) / k_per;
         const params: GemmParams = .{
             .M = @intCast(M),
@@ -519,9 +698,8 @@ pub const Context = struct {
         };
         var ws: Buffer = c.buf;
         if (splits > 1) ws = try self.splitWorkspace(splits * M * N);
-        const kernel: Kernel = if (a.trans) (if (b.trans) Kernel.gemm_tt else .gemm_tn) else (if (b.trans) Kernel.gemm_nt else .gemm_nn);
-        const e = self.enc orelse return;
-        e.setPipeline(self.pipeline(kernel));
+        const e = if (self.enc) |*x| x else return;
+        e.setPipeline(pipe);
         e.setBuffer(a.buf, a.off * 4, 0);
         e.setBuffer(b.buf, b.off * 4, 1);
         e.setBuffer(c.buf, c.off * 4, 2);
@@ -537,10 +715,10 @@ pub const Context = struct {
         e.setBuffer(epa.mask orelse c.buf, 0, 8);
         e.setBuffer(epa.q_buf orelse c.buf, 0, 9);
         e.setBytes(std.mem.asBytes(&epa.params), 10);
-        e.dispatchGroups(.{ .width = (N + bn - 1) / bn, .height = (M + bm - 1) / bm, .depth = @max(splits, 1) }, .{ .width = 128 });
+        e.dispatchGroups(.{ .width = (N + bn - 1) / bn, .height = (M + bm - 1) / bm, .depth = @max(splits, 1) }, .{ .width = threads });
         self.dispatched(kernel);
         if (splits > 1) {
-            const e2 = self.enc orelse return;
+            const e2 = if (self.enc) |*x| x else return;
             e2.setPipeline(self.pipeline(.gemm_reduce));
             e2.setBuffer(ws, 0, 0);
             e2.setBuffer(c.buf, c.off * 4, 1);
@@ -553,7 +731,7 @@ pub const Context = struct {
             // Split product: the activation as its own pass over C.
             var p2 = x.params;
             p2.n = @intCast(M * N);
-            const e3 = self.enc orelse return;
+            const e3 = if (self.enc) |*y| y else return;
             e3.setBuffer(x.out, 0, 0);
             e3.setBuffer(c.buf, 0, 1);
             e3.setBuffer(x.res orelse c.buf, 0, 2);
@@ -566,7 +744,7 @@ pub const Context = struct {
         try self.maybeSplit();
     }
 
-    fn splitWorkspace(self: *Context, n: usize) metal.Error!Buffer {
+    fn splitWorkspace(self: *Context, n: usize) Error!Buffer {
         return self.replaceBuffer(&self.split_ws, f32, n, n / 2);
     }
 };
@@ -580,7 +758,7 @@ pub const ArraySize = struct { name: []const u8, factors: []const usize };
 /// message naming the array and `option`, what to lower) otherwise. Called
 /// before anything is allocated or encoded, so that no count reaches a
 /// 32-bit conversion that would overflow.
-pub fn checkIndexable(diag: *Diag, arrays: []const ArraySize, option: []const u8) metal.Error!void {
+pub fn checkIndexable(diag: *Diag, arrays: []const ArraySize, option: []const u8) Error!void {
     for (arrays) |arr| {
         var n: u128 = 1;
         for (arr.factors) |f| n = @min(n * f, @as(u128, std.math.maxInt(u64)));
@@ -601,7 +779,7 @@ test checkIndexable {
     try std.testing.expectError(error.GpuBatchTooLarge, checkIndexable(&diag, &.{.{ .name = "y", .factors = &.{ 1 << 40, 1 << 40 } }}, "-b"));
 }
 
-fn checkU32(ctx: *Context, xs: []const usize) metal.Error!void {
+fn checkU32(ctx: *Context, xs: []const usize) Error!void {
     for (xs) |x| if (x > std.math.maxInt(u32)) {
         ctx.diag.set("a matrix dimension of {d} is too large for the GPU kernels", .{x});
         return error.GpuOutOfMemory;
