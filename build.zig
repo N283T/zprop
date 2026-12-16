@@ -48,6 +48,24 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(exe);
 
+    if (!target.result.abi.isMusl()) {
+        const shared = b.addLibrary(.{
+            .linkage = .dynamic,
+            .name = "zprop",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/capi.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                .imports = &.{
+                    .{ .name = "zchem", .module = zchem },
+                    .{ .name = "zprop", .module = lib },
+                },
+            }),
+        });
+        b.installArtifact(shared);
+    }
+
     const run = b.addRunArtifact(exe);
     run.step.dependOn(b.getInstallStep());
     run.addPassthruArgs();
