@@ -28,6 +28,7 @@ pub const train = @import("train.zig");
 pub const writer = @import("writer.zig");
 pub const profile = @import("profile.zig");
 pub const outfile = @import("outfile.zig");
+pub const npy = @import("npy.zig");
 pub const metal = @import("metal.zig");
 pub const cuda = @import("cuda.zig");
 pub const gpu = @import("gpu.zig");
@@ -54,6 +55,7 @@ test {
     _ = writer;
     _ = profile;
     _ = outfile;
+    _ = npy;
     _ = metal;
     _ = cuda;
     _ = gpu;

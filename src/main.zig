@@ -70,10 +70,13 @@ const usage =
     \\  --ffn-block-index I            0: after aggregation (and batch norm);
     \\                                 k: output of the k-th FFN linear layer;
     \\                                 negative: from the end (default -1)
+    \\  --format csv|npy               output format (default: npy if -o ends with
+    \\                                 .npy, else csv; npy writes float32 (N, D))
     \\
 ;
 
 const Command = enum { predict, fingerprint, featurize, train };
+const FingerprintFormat = enum { auto, csv, npy };
 
 const Options = struct {
     command: Command,
@@ -90,6 +93,7 @@ const Options = struct {
     timing: bool = false,
     raw_outputs: bool = false,
     ffn_block_index: i64 = -1,
+    fp_format: FingerprintFormat = .auto,
     accelerator: Accelerator = .cpu,
     precision: zp.gpu.Precision = .fp32,
     profile: bool = false,
@@ -299,6 +303,12 @@ fn parseArgs(cli: *Cli, args: []const [:0]const u8, o: *Options) !bool {
         } else if (isOneOf(a, &.{"--ffn-block-index"}) and o.command == .fingerprint) {
             const v = try optionValue(cli, args, &i, a);
             o.ffn_block_index = std.fmt.parseInt(i64, v, 10) catch return cli.fail("bad FFN block index '{s}'", .{v});
+        } else if (isOneOf(a, &.{"--format"}) and o.command == .fingerprint) {
+            const v = try optionValue(cli, args, &i, a);
+            const fmt = std.meta.stringToEnum(FingerprintFormat, v) orelse
+                return cli.fail("--format {s} is not supported (csv, npy)", .{v});
+            if (fmt == .auto) return cli.fail("--format {s} is not supported (csv, npy)", .{v});
+            o.fp_format = fmt;
         } else if (isOneOf(a, &.{"--uncertainty-method"})) {
             const v = try optionValue(cli, args, &i, a);
             if (!std.mem.eql(u8, v, "none")) return cli.fail("--uncertainty-method {s} is not supported (--raw-outputs writes the head's own outputs)", .{v});
@@ -315,6 +325,14 @@ fn parseArgs(cli: *Cli, args: []const [:0]const u8, o: *Options) !bool {
     if (o.command == .featurize and o.model_paths.items.len > 0) return cli.fail("featurize takes no model", .{});
     if (o.command == .featurize and o.accelerator != .cpu) return cli.fail("featurize runs on the CPU only (--accelerator {s} is not supported there)", .{o.accelerator.flagName()});
     if (o.accelerator == .cpu and o.precision != .fp32) return cli.fail("--precision {t} requires a CUDA GPU (--accelerator cuda)", .{o.precision});
+    if (o.command == .fingerprint) {
+        if (o.output) |out_p| {
+            if (o.fp_format == .csv and std.mem.endsWith(u8, out_p, ".npy"))
+                return cli.fail("output '{s}' ends with '.npy' but --format csv was given", .{out_p});
+            if (o.fp_format == .npy and std.mem.endsWith(u8, out_p, ".csv"))
+                return cli.fail("output '{s}' ends with '.csv' but --format npy was given", .{out_p});
+        }
+    }
     return false;
 }
 
@@ -728,9 +746,13 @@ pub fn writeFloat(w: *Io.Writer, x: f32) !void {
     return w.print("{e}", .{x});
 }
 
-fn defaultOutput(arena: Allocator, input: []const u8, suffix: []const u8) ![]const u8 {
+fn defaultOutputExt(arena: Allocator, input: []const u8, suffix: []const u8, ext: []const u8) ![]const u8 {
     const stem = if (std.mem.endsWith(u8, input, ".csv")) input[0 .. input.len - 4] else input;
-    return std.fmt.allocPrint(arena, "{s}{s}.csv", .{ stem, suffix });
+    return std.fmt.allocPrint(arena, "{s}{s}{s}", .{ stem, suffix, ext });
+}
+
+fn defaultOutput(arena: Allocator, input: []const u8, suffix: []const u8) ![]const u8 {
+    return defaultOutputExt(arena, input, suffix, ".csv");
 }
 
 /// `PATH.csv` -> `PATH{insert}.csv`.
@@ -944,6 +966,23 @@ fn writePredictionFile(cli: *Cli, o: *const Options, input: *const Input, m: *co
 
 fn writeFingerprints(cli: *Cli, o: *const Options, values: []const []f32, widths: []const usize) !void {
     const arena = cli.init.arena.allocator();
+    const use_npy = o.fp_format == .npy or (o.fp_format == .auto and o.output != null and std.mem.endsWith(u8, o.output.?, ".npy"));
+    if (use_npy) {
+        const base = o.output orelse try defaultOutputExt(arena, o.input.?, "_fps", ".npy");
+        for (values, widths, 0..) |v, wd, mi| {
+            const path = if (values.len == 1)
+                base
+            else
+                try withStemSuffix(arena, base, try std.fmt.allocPrint(arena, "_{d}", .{mi}));
+            var out: OutputFile = .{};
+            try out.create(cli, path);
+            errdefer out.abort();
+            const rows = if (wd == 0) 0 else v.len / wd;
+            try zp.npy.writeF32(&out.writer.interface, rows, wd, v);
+            try out.finish(cli);
+        }
+        return;
+    }
     const base = o.output orelse try defaultOutput(arena, o.input.?, "_fps");
     for (values, widths, 0..) |v, wd, mi| {
         const path = try withStemSuffix(arena, base, try std.fmt.allocPrint(arena, "_{d}", .{mi}));
