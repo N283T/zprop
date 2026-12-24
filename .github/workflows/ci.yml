@@ -3,32 +3,77 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - '**.md'
+      - '.gitignore'
+      - '.zenodo.json'
+      - 'CITATION.cff'
+      - 'docs/**'
+      - 'plans/**'
+      - 'benchmarks/**'
+      - 'website/**'
+      - 'LICENSE'
   pull_request:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - '.gitignore'
+      - '.zenodo.json'
+      - 'CITATION.cff'
+      - 'docs/**'
+      - 'plans/**'
+      - 'benchmarks/**'
+      - 'website/**'
+      - 'LICENSE'
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
-  build-and-test:
-    name: Build & Test (Zig 0.17.1)
+  fmt:
+    name: Format check
     runs-on: ubuntu-latest
-    env:
-      ZIG_VERSION: "0.17.1"
+    timeout-minutes: 20
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
 
-      - name: Install Zig 0.17.1
-        run: |
-          curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -o /tmp/zig.tar.xz
-          tar -xf /tmp/zig.tar.xz -C /opt
-          echo "/opt/zig-x86_64-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
-
-      - name: Show Zig version
-        run: zig version
+      - name: Setup Zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+          cache-key: ${{ hashFiles('build.zig.zon') }}
 
       - name: Check formatting
         run: zig fmt --check src/ build.zig
+
+  build:
+    name: Build & Test (${{ matrix.name }})
+    needs: [fmt]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: Linux
+          - os: macos-latest
+            name: macOS
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+          cache-key: ${{ hashFiles('build.zig.zon') }}
 
       - name: Run unit tests
         run: zig build test --summary all
