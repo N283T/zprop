@@ -14,8 +14,7 @@ exactly on ordinary organic molecules.
 
 ## Build
 
-Zig 0.17.1 and a zchem checkout next to this one (`../zchem`, on a `main`
-that has `zchem.rdkit_props`, added by N283T/zchem#166):
+Zig 0.17.1 (`build.zig.zon` fetches the pinned public [`N283T/zchem`](https://github.com/N283T/zchem) dependency automatically; runtime supports CPU, Apple Metal, and NVIDIA CUDA via `dlopen`/NVRTC with no compile-time CUDA SDK required):
 
 ```bash
 zig build -Doptimize=ReleaseFast        # zig-out/bin/zprop
