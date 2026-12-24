@@ -247,10 +247,10 @@ pub const Model = struct {
         self.w_i.deinit();
         self.w_o.deinit();
         inline for (.{
-            "b_i",        "w_h",         "b_h",         "b_o",        "hop_logits",
-            "vn_init",    "out_norm_w",  "att_w",       "att_b",      "agg_proj_w",
+            "b_i",        "w_h",         "b_h",         "b_o",         "hop_logits",
+            "vn_init",    "out_norm_w",  "att_w",       "att_b",       "agg_proj_w",
             "agg_proj_b", "agg_gate_w1", "agg_gate_b1", "agg_gate_w2", "agg_gate_b2",
-            "agg_val_w",  "agg_val_b",   "agg_p_logit", "bn_a",       "bn_b",
+            "agg_val_w",  "agg_val_b",   "agg_p_logit", "bn_a",        "bn_b",
         }) |f| if (@field(self, f)) |b| b.deinit();
         if (self.vn_shared) |vn| deinitVn(vn);
         for (self.modern_hops) |mh| {
@@ -393,15 +393,15 @@ pub const Runner = struct {
         self.ctx.drain() catch {};
         for (&self.sets) |*s| s.deinit();
         inline for (.{
-            "x",          "h0",         "h",          "tmp",         "m_atoms",
-            "m",          "vm",         "hv",         "logits",      "hop_atoms",
-            "hop_w",      "m_jk",       "vn_g",       "vn_in",       "vn_normed",
-            "vn_rrms",    "vn_mlp1",    "vn_bc",      "mod_normed",  "mod_rrms",
-            "mod_act",    "out_normed", "out_rrms",   "agg_sum",     "agg_mean",
-            "agg_max",    "agg_sd",     "agg_mn",     "agg_mxn",     "agg_sdn",
-            "agg_lns_in", "agg_lns_out","agg_tmp1",   "agg_tmp2",    "agg_feat",
-            "agg_gate_act","agg_scores","agg_val",    "agg_alpha",   "agg_smax",
-            "z",          "f1",         "f2",         "out",
+            "x",            "h0",          "h",        "tmp",        "m_atoms",
+            "m",            "vm",          "hv",       "logits",     "hop_atoms",
+            "hop_w",        "m_jk",        "vn_g",     "vn_in",      "vn_normed",
+            "vn_rrms",      "vn_mlp1",     "vn_bc",    "mod_normed", "mod_rrms",
+            "mod_act",      "out_normed",  "out_rrms", "agg_sum",    "agg_mean",
+            "agg_max",      "agg_sd",      "agg_mn",   "agg_mxn",    "agg_sdn",
+            "agg_lns_in",   "agg_lns_out", "agg_tmp1", "agg_tmp2",   "agg_feat",
+            "agg_gate_act", "agg_scores",  "agg_val",  "agg_alpha",  "agg_smax",
+            "z",            "f1",          "f2",       "out",
         }) |f| @field(self, f).deinit();
         for (&self.bg) |*b| b.deinit(self.gpa);
         self.index.deinit(self.gpa);
@@ -512,9 +512,9 @@ pub const Runner = struct {
         const batch_bytes = std.mem.sliceAsBytes(self.index.batch.items);
         const edge_batch_bytes = std.mem.sliceAsBytes(self.index.edge_batch.items);
         const parts = [_]usize{
-            v_bytes.len,          e_bytes.len,       src_bytes.len,
-            rev_bytes.len,        in_start_bytes.len, in_list_bytes.len,
-            mol_start_bytes.len,  batch_bytes.len,   edge_batch_bytes.len,
+            v_bytes.len,         e_bytes.len,        src_bytes.len,
+            rev_bytes.len,       in_start_bytes.len, in_list_bytes.len,
+            mol_start_bytes.len, batch_bytes.len,    edge_batch_bytes.len,
         };
         var total_bytes: usize = 0;
         for (parts) |sz| total_bytes += align256(@max(sz, 16));

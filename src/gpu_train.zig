@@ -821,9 +821,9 @@ pub const Trainer = struct {
         errdefer for (made.items) |b| b.deinit();
         // The per-depth and per-layer lists (their buffers are in `made`).
         const slice_fields = .{
-            "h_in",      "msg",        "z",          "h",          "drop_h",
-            "f_in",      "f_pre",      "drop_f",     "vn_g",       "vn_in",
-            "vn_rrms",   "vn_normed",  "vn_mlp_pre", "vn_mlp_act", "mod_rrms",
+            "h_in",       "msg",       "z",          "h",          "drop_h",
+            "f_in",       "f_pre",     "drop_f",     "vn_g",       "vn_in",
+            "vn_rrms",    "vn_normed", "vn_mlp_pre", "vn_mlp_act", "mod_rrms",
             "mod_normed", "mod_act",   "mod_upd",
         };
         const H = struct {

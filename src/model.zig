@@ -1059,10 +1059,10 @@ pub const Workspace = struct {
 
     pub fn deinit(self: *Workspace, gpa: Allocator) void {
         inline for (.{
-            "x",          "h0",       "h",        "tmp",      "m_atoms",  "m",         "vm",       "hv",
-            "z",          "f1",       "f2",       "hop_w",    "m_jk",     "vn_g",      "vn_in",    "vn_normed",
-            "vn_mlp1",    "vn_mlp2",  "vn_bc",    "out_normed", "agg_feat", "agg_a",     "agg_b",    "agg_c",
-            "agg_d",      "agg_e",
+            "x",       "h0",      "h",     "tmp",        "m_atoms",  "m",     "vm",    "hv",
+            "z",       "f1",      "f2",    "hop_w",      "m_jk",     "vn_g",  "vn_in", "vn_normed",
+            "vn_mlp1", "vn_mlp2", "vn_bc", "out_normed", "agg_feat", "agg_a", "agg_b", "agg_c",
+            "agg_d",   "agg_e",
         }) |f| @field(self, f).deinit(gpa);
         for (self.hop_atoms.items) |*b| b.deinit(gpa);
         self.hop_atoms.deinit(gpa);

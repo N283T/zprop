@@ -4,7 +4,10 @@
     .fingerprint = 0xfb6a1585b0478f1b,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
-        .zchem = .{ .path = "../zchem" },
+        .zchem = .{
+            .url = "git+https://github.com/N283T/zchem.git#af3271276704ee0327f171256e93f4f842e5fd83",
+            .hash = "zchem-0.3.0-QmKyIrjPyACnt-6fJaWoSnxYq7zIU-x2c9N2AHQzXHFW",
+        },
     },
-    .paths = .{ "build.zig", "build.zig.zon", "src", "tests", "README.md" },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "tests", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md" },
 }

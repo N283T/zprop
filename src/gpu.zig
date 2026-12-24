@@ -155,13 +155,36 @@ pub fn threadsOf(k: Kernel) usize {
         .colsum => 32 * 16,
         .sum_partials, .max_abs_partials, .rmsnorm_fwd, .rmsnorm_bwd_dx, .layernorm_fwd, .layernorm_bwd_dx => 256,
         // `dispatch2` grids: 32 x 8.
-        .gemm_reduce, .gather_rows, .build_x, .concat_rows, .undirected_avg, .gather_sum, .edge_diff, .aggregate_fwd, .aggregate_bwd, .bn_eval, .attentive_sum,
-        .scatter_add_idx, .atom_mol_mean_add, .edge_to_mol_sum, .concat_mp_out, .split_mp_out,
-        .rmsnorm_bwd_dw_parts, .layernorm_bwd_dg_db_parts,
-        .jk_combine_fwd, .jk_combine_bwd_dhop_parts, .jk_atoms_bwd,
-        .pna_stats_fwd, .pna_pack_fwd, .pna_unpack_bwd, .pna_atoms_bwd,
-        .gated_attn_pool_fwd, .gated_attn_val_bwd, .gated_attn_scores_bwd,
-        .gem_pool_fwd, .gem_pool_bwd,
+        .gemm_reduce,
+        .gather_rows,
+        .build_x,
+        .concat_rows,
+        .undirected_avg,
+        .gather_sum,
+        .edge_diff,
+        .aggregate_fwd,
+        .aggregate_bwd,
+        .bn_eval,
+        .attentive_sum,
+        .scatter_add_idx,
+        .atom_mol_mean_add,
+        .edge_to_mol_sum,
+        .concat_mp_out,
+        .split_mp_out,
+        .rmsnorm_bwd_dw_parts,
+        .layernorm_bwd_dg_db_parts,
+        .jk_combine_fwd,
+        .jk_combine_bwd_dhop_parts,
+        .jk_atoms_bwd,
+        .pna_stats_fwd,
+        .pna_pack_fwd,
+        .pna_unpack_bwd,
+        .pna_atoms_bwd,
+        .gated_attn_pool_fwd,
+        .gated_attn_val_bwd,
+        .gated_attn_scores_bwd,
+        .gem_pool_fwd,
+        .gem_pool_bwd,
         => 32 * 8,
         else => 1,
     };
@@ -632,7 +655,7 @@ pub const Context = struct {
         if (M == 0 or N == 0) return;
         try checkU32(self, &.{ M, N, K, a.ld, b.ld, c.ld });
         const op_idx: usize = (@as(usize, @intFromBool(a.trans)) << 1) | @as(usize, @intFromBool(b.trans));
-        const kernel: Kernel = @enumFromInt(@backingInt(Kernel.gemm_nn) + op_idx);
+        const kernel: Kernel = @fromBackingInt(@intCast(@backingInt(Kernel.gemm_nn) + op_idx));
         var bm: usize = 64;
         var bn: usize = 64;
         var threads: usize = 128;
