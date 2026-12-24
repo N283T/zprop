@@ -8,7 +8,7 @@ train` trains models as `chemprop train` does (the same splits, initial
 weights, batch order and learning-rate schedule; losses, weights and test
 predictions that differ only by float32 rounding, which a long run amplifies
 exactly as it amplifies chemprop's own) and writes `best.pt` files that
-Python chemprop loads. Molecules are read by [zchem](../zchem), whose
+Python chemprop loads. Molecules are read by [zchem](https://github.com/N283T/zchem), whose
 RDKit-compatible atom and bond values reproduce chemprop's featurization
 exactly on ordinary organic molecules.
 
