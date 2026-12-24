@@ -1,5 +1,7 @@
 # zprop
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25596543.svg)](https://doi.org/10.5281/zenodo.25596543)
+
 [chemprop](https://github.com/chemprop/chemprop) v2 in pure Zig: training
 and inference of single-molecule models with no Python, PyTorch or RDKit at
 run time. zprop reads chemprop's own `.pt` and `.ckpt` model files and
