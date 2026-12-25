@@ -570,6 +570,20 @@ __device__ __forceinline__ u32 f32_to_tf32(float x) {
     return out;
 }
 
+// 4x4 in-register transpose across 4 consecutive lanes (kt = lane & 3).
+// Before: lane kt holds (row 0..3) at column kt.
+// After:  lane kt holds (col 0..3) at row kt.
+__device__ __forceinline__ void transpose4x4_u32(u32 kt, u32 &t0, u32 &t1, u32 &t2, u32 &t3) {
+    const u32 p0 = __shfl_xor_sync(0xffffffffu, (kt & 1u) ? t0 : t1, 1u);
+    if (kt & 1u) t0 = p0; else t1 = p0;
+    const u32 p1 = __shfl_xor_sync(0xffffffffu, (kt & 1u) ? t2 : t3, 1u);
+    if (kt & 1u) t2 = p1; else t3 = p1;
+    const u32 q0 = __shfl_xor_sync(0xffffffffu, (kt & 2u) ? t0 : t2, 2u);
+    if (kt & 2u) t0 = q0; else t2 = q0;
+    const u32 q1 = __shfl_xor_sync(0xffffffffu, (kt & 2u) ? t1 : t3, 2u);
+    if (kt & 2u) t1 = q1; else t3 = q1;
+}
+
 template <u32 WM_TILES, u32 WN_TILES>
 __device__ __forceinline__ void tcEpilogueInit(float acc[WM_TILES][WN_TILES][4], float *C, const float * __restrict__ bias,
                                                const GemmParams &p, u32 m0, u32 n0, u32 wm_base, u32 wn_base,
@@ -713,11 +727,20 @@ __device__ __forceinline__ void loadRegsBf16(const float * __restrict__ src, u32
                 f1_out[v] = make_float4(arr[4], arr[5], arr[6], arr[7]);
             }
         } else {
-            const u32 r4 = idx % (ROWS / 4u);
-            const u32 row = r4 * 4u;
-            const u32 k2 = (idx / (ROWS / 4u)) * 2u;
+            // Warp-tiled 8x4 layout: 8 contiguous float4s (128B cache line) along row
+            // x 4 consecutive k-pairs per warp, enabling 4x4 warp-shuffle transpose
+            // and conflict-free 128-bit uint4 SMEM stores.
+            constexpr u32 ROW_BLOCKS = ROWS / 32u;
+            const u32 warp = tid >> 5;
+            const u32 lane = tid & 31u;
+            const u32 w_row = warp % ROW_BLOCKS;
+            const u32 w_k = warp / ROW_BLOCKS;
+            const u32 r4 = lane >> 2;
+            const u32 kt = lane & 3u;
+            const u32 row = w_row * 32u + r4 * 4u;
+            const u32 k_chunk = v * 2u + w_k;
             const u32 rr0 = base0 + row;
-            const u32 kk = k0 + k2;
+            const u32 kk = k0 + k_chunk * 8u + kt * 2u;
             if (full && vec) {
                 f0_out[v] = *(const float4 *)(src + (u64)kk * ld + rr0);
                 f1_out[v] = *(const float4 *)(src + (u64)(kk + 1u) * ld + rr0);
@@ -740,10 +763,10 @@ template <bool TRANS_GMEM, u32 ROWS, u32 THREADS>
 __device__ __forceinline__ void storeSmemBf16(u32 tid, const float4 f0_in[2], const float4 f1_in[2], u16 smem[ROWS][32]) {
     #pragma unroll
     for (u32 v = 0; v < 2; v++) {
-        const u32 idx = tid + v * THREADS;
         const float4 f0 = f0_in[v];
         const float4 f1 = f1_in[v];
         if (!TRANS_GMEM) {
+            const u32 idx = tid + v * THREADS;
             const u32 row = idx >> 2;
             const u32 c = idx & 3u;
             const uint4 packed = make_uint4(
@@ -754,15 +777,21 @@ __device__ __forceinline__ void storeSmemBf16(u32 tid, const float4 f0_in[2], co
             );
             *(uint4 *)&smem[row][swiz16(row, c) * 8u] = packed;
         } else {
-            const u32 r4 = idx % (ROWS / 4u);
-            const u32 row = r4 * 4u;
-            const u32 k2 = (idx / (ROWS / 4u)) * 2u;
-            const u32 c = k2 >> 3;
-            const u32 off = k2 & 7u;
-            *(u32 *)&smem[row + 0u][swiz16(row + 0u, c) * 8u + off] = f32x2_to_bf16x2(f0.x, f1.x);
-            *(u32 *)&smem[row + 1u][swiz16(row + 1u, c) * 8u + off] = f32x2_to_bf16x2(f0.y, f1.y);
-            *(u32 *)&smem[row + 2u][swiz16(row + 2u, c) * 8u + off] = f32x2_to_bf16x2(f0.z, f1.z);
-            *(u32 *)&smem[row + 3u][swiz16(row + 3u, c) * 8u + off] = f32x2_to_bf16x2(f0.w, f1.w);
+            constexpr u32 ROW_BLOCKS = ROWS / 32u;
+            const u32 warp = tid >> 5;
+            const u32 lane = tid & 31u;
+            const u32 w_row = warp % ROW_BLOCKS;
+            const u32 w_k = warp / ROW_BLOCKS;
+            const u32 r4 = lane >> 2;
+            const u32 kt = lane & 3u;
+            const u32 row = w_row * 32u + r4 * 4u + kt;
+            const u32 c = v * 2u + w_k;
+            u32 t0 = f32x2_to_bf16x2(f0.x, f1.x);
+            u32 t1 = f32x2_to_bf16x2(f0.y, f1.y);
+            u32 t2 = f32x2_to_bf16x2(f0.z, f1.z);
+            u32 t3 = f32x2_to_bf16x2(f0.w, f1.w);
+            transpose4x4_u32(kt, t0, t1, t2, t3);
+            *(uint4 *)&smem[row][swiz16(row, c) * 8u] = make_uint4(t0, t1, t2, t3);
         }
     }
 }
@@ -901,11 +930,17 @@ __device__ __forceinline__ void loadRegsTf32(const float * __restrict__ src, u32
                 f_out[v] = make_float4(arr[0], arr[1], arr[2], arr[3]);
             }
         } else {
-            const u32 r4 = idx % (ROWS / 4u);
-            const u32 row = r4 * 4u;
-            const u32 k = idx / (ROWS / 4u);
+            constexpr u32 ROW_BLOCKS = ROWS / 32u;
+            const u32 warp = tid >> 5;
+            const u32 lane = tid & 31u;
+            const u32 w_row = warp % ROW_BLOCKS;
+            const u32 w_k = warp / ROW_BLOCKS;
+            const u32 r4 = lane >> 2;
+            const u32 kt = lane & 3u;
+            const u32 row = w_row * 32u + r4 * 4u;
+            const u32 k_chunk = v * 2u + w_k;
             const u32 rr0 = base0 + row;
-            const u32 kk = k0 + k;
+            const u32 kk = k0 + k_chunk * 4u + kt;
             if (full && vec) {
                 f_out[v] = *(const float4 *)(src + (u64)kk * ld + rr0);
             } else {
@@ -925,24 +960,30 @@ template <bool TRANS_GMEM, u32 ROWS, u32 THREADS>
 __device__ __forceinline__ void storeSmemTf32(u32 tid, const float4 f_in[2], u32 smem[ROWS][16]) {
     #pragma unroll
     for (u32 v = 0; v < 2; v++) {
-        const u32 idx = tid + v * THREADS;
         const float4 f = f_in[v];
         if (!TRANS_GMEM) {
+            const u32 idx = tid + v * THREADS;
             const u32 row = idx >> 2;
             const u32 c = idx & 3u;
             *(uint4 *)&smem[row][swiz16(row, c) * 4u] = make_uint4(
                 f32_to_tf32(f.x), f32_to_tf32(f.y), f32_to_tf32(f.z), f32_to_tf32(f.w)
             );
         } else {
-            const u32 r4 = idx % (ROWS / 4u);
-            const u32 row = r4 * 4u;
-            const u32 k = idx / (ROWS / 4u);
-            const u32 c = k >> 2;
-            const u32 off = k & 3u;
-            smem[row + 0u][swiz16(row + 0u, c) * 4u + off] = f32_to_tf32(f.x);
-            smem[row + 1u][swiz16(row + 1u, c) * 4u + off] = f32_to_tf32(f.y);
-            smem[row + 2u][swiz16(row + 2u, c) * 4u + off] = f32_to_tf32(f.z);
-            smem[row + 3u][swiz16(row + 3u, c) * 4u + off] = f32_to_tf32(f.w);
+            constexpr u32 ROW_BLOCKS = ROWS / 32u;
+            const u32 warp = tid >> 5;
+            const u32 lane = tid & 31u;
+            const u32 w_row = warp % ROW_BLOCKS;
+            const u32 w_k = warp / ROW_BLOCKS;
+            const u32 r4 = lane >> 2;
+            const u32 kt = lane & 3u;
+            const u32 row = w_row * 32u + r4 * 4u + kt;
+            const u32 c = v * 2u + w_k;
+            u32 t0 = f32_to_tf32(f.x);
+            u32 t1 = f32_to_tf32(f.y);
+            u32 t2 = f32_to_tf32(f.z);
+            u32 t3 = f32_to_tf32(f.w);
+            transpose4x4_u32(kt, t0, t1, t2, t3);
+            *(uint4 *)&smem[row][swiz16(row, c) * 4u] = make_uint4(t0, t1, t2, t3);
         }
     }
 }

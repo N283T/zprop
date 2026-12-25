@@ -114,6 +114,7 @@ fn sym(comptime T: type, handle: *anyopaque, name: [:0]const u8) ?T {
 }
 
 fn loadNow() ?Runtime {
+    _ = std.c.dlopen("/usr/lib/wsl/lib/libdxcore.so", .{ .LAZY = true, .GLOBAL = true });
     const cu = dlopenAny(&.{
         "libcuda.so.1",
         "libcuda.so",
@@ -129,9 +130,20 @@ fn loadNow() ?Runtime {
         "/usr/local/cuda/lib64/libnvrtc.so",
         "/usr/local/cuda/lib64/libnvrtc.so.13",
         "/usr/local/cuda/lib64/libnvrtc.so.12",
+        "/usr/local/cuda/targets/x86_64-linux/lib/libnvrtc.so",
         "/usr/lib/x86_64-linux-gnu/libnvrtc.so",
         "/usr/lib/aarch64-linux-gnu/libnvrtc.so",
     }) orelse return null;
+    for ([_][:0]const u8{
+        "libnvrtc-builtins.so",
+        "libnvrtc-builtins.so.13.1",
+        "libnvrtc-builtins.so.13",
+        "libnvrtc-builtins.so.12",
+        "/usr/local/cuda/lib64/libnvrtc-builtins.so",
+        "/usr/local/cuda/targets/x86_64-linux/lib/libnvrtc-builtins.so",
+    }) |bname| {
+        if (std.c.dlopen(bname.ptr, .{ .LAZY = true, .GLOBAL = true }) != null) break;
+    }
     return .{
         .cuInit = sym(@FieldType(Runtime, "cuInit"), cu, "cuInit") orelse return null,
         .cuDeviceGet = sym(@FieldType(Runtime, "cuDeviceGet"), cu, "cuDeviceGet") orelse return null,

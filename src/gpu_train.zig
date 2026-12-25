@@ -1471,7 +1471,11 @@ pub const Trainer = struct {
                 ctx.setBuf(self.bn_var, 0, 5);
                 ctx.setBuf(self.params, 0, 6);
                 ctx.setVal(Bn{ .n = u(nm), .w = u(dh), .gamma_off = go, .beta_off = bo }, 7);
-                ctx.dispatch1(.bn_train, dh);
+                if (comptime @import("cuda.zig").enabled) {
+                    ctx.dispatchGroups2(.bn_train, .{ .width = (dh + 31) / 32 }, 32, 16);
+                } else {
+                    ctx.dispatch1(.bn_train, dh);
+                }
             } else {
                 ctx.setBuf(self.g, 0, 0);
                 ctx.setBuf(self.gn, 0, 1);
@@ -1656,7 +1660,11 @@ pub const Trainer = struct {
             ctx.setBuf(self.params, 0, 4);
             ctx.setBuf(self.grad, 0, 5);
             ctx.setVal(Bn{ .n = u(nm), .w = u(dh), .gamma_off = u(l.bn_w.?), .beta_off = u(l.bn_b.?) }, 6);
-            ctx.dispatch1(.bn_bwd, dh);
+            if (comptime @import("cuda.zig").enabled) {
+                ctx.dispatchGroups2(.bn_bwd, .{ .width = (dh + 31) / 32 }, 32, 16);
+            } else {
+                ctx.dispatch1(.bn_bwd, dh);
+            }
         }
         // Aggregation.
         if (!a.aggregation.isLearned()) {
