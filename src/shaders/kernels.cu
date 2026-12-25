@@ -276,31 +276,67 @@ extern "C" __global__ void norm_scale(float *norm) {
 
 struct Bn { u32 n; u32 w; u32 gamma_off; u32 beta_off; };
 
-extern "C" __global__ void bn_train(const float *x, float *y, float *xhat, float *inv,
-                                    float *run_mean, float *run_var, const float *params, Bn p) {
-    const u32 j = blockIdx.x * blockDim.x + threadIdx.x;
-    if (j >= p.w) return;
+extern "C" __global__ void bn_train(const float * __restrict__ x, float * __restrict__ y,
+                                    float * __restrict__ xhat, float * __restrict__ inv,
+                                    float * __restrict__ run_mean, float * __restrict__ run_var,
+                                    const float * __restrict__ params, Bn p) {
+    __shared__ float part[16][32];
+    __shared__ float s_mean[32];
+    __shared__ float s_inv[32];
+    const u32 tx = threadIdx.x;
+    const u32 ty = threadIdx.y;
+    const u32 j = blockIdx.x * 32u + tx;
+    const bool valid = j < p.w;
     const float nf = (float)p.n;
+
     float s = 0.0f;
-    for (u32 i = 0; i < p.n; i++) s += x[(u64)i * p.w + j];
-    const float mean = s / nf;
+    if (valid) {
+        for (u32 i = ty; i < p.n; i += 16u) s += x[(u64)i * p.w + j];
+    }
+    part[ty][tx] = s;
+    __syncthreads();
+    if (ty == 0u) {
+        float tot = 0.0f;
+        for (u32 l = 0u; l < 16u; l++) tot += part[l][tx];
+        s_mean[tx] = tot / nf;
+    }
+    __syncthreads();
+    const float mean = s_mean[tx];
+
     float v = 0.0f;
-    for (u32 i = 0; i < p.n; i++) {
-        const float d = x[(u64)i * p.w + j] - mean;
-        v += d * d;
+    if (valid) {
+        for (u32 i = ty; i < p.n; i += 16u) {
+            const float d = x[(u64)i * p.w + j] - mean;
+            v += d * d;
+        }
     }
-    const float variance = v / nf;
-    const float invstd = 1.0f / sqrtf(variance + 1e-5f);
-    inv[j] = invstd;
-    const float gamma = params[p.gamma_off + j], beta = params[p.beta_off + j];
-    for (u32 i = 0; i < p.n; i++) {
-        const float xh = (x[(u64)i * p.w + j] - mean) * invstd;
-        xhat[(u64)i * p.w + j] = xh;
-        y[(u64)i * p.w + j] = xh * gamma + beta;
+    part[ty][tx] = v;
+    __syncthreads();
+    if (ty == 0u) {
+        float tot_v = 0.0f;
+        for (u32 l = 0u; l < 16u; l++) tot_v += part[l][tx];
+        const float variance = tot_v / nf;
+        const float invstd = 1.0f / sqrtf(variance + 1e-5f);
+        s_inv[tx] = invstd;
+        if (valid) {
+            inv[j] = invstd;
+            const float unbiased = p.n > 1u ? tot_v / (nf - 1.0f) : variance;
+            run_mean[j] = (1.0f - 0.1f) * run_mean[j] + 0.1f * mean;
+            run_var[j] = (1.0f - 0.1f) * run_var[j] + 0.1f * unbiased;
+        }
     }
-    const float unbiased = p.n > 1u ? v / (nf - 1.0f) : variance;
-    run_mean[j] = (1.0f - 0.1f) * run_mean[j] + 0.1f * mean;
-    run_var[j] = (1.0f - 0.1f) * run_var[j] + 0.1f * unbiased;
+    __syncthreads();
+    const float invstd = s_inv[tx];
+    if (valid) {
+        const float gamma = params[p.gamma_off + j];
+        const float beta = params[p.beta_off + j];
+        for (u32 i = ty; i < p.n; i += 16u) {
+            const u64 idx = (u64)i * p.w + j;
+            const float xh = (x[idx] - mean) * invstd;
+            xhat[idx] = xh;
+            y[idx] = xh * gamma + beta;
+        }
+    }
 }
 
 struct BnEval { u32 n; u32 w; u32 gamma_off; u32 beta_off; u32 folded; };
@@ -323,25 +359,57 @@ extern "C" __global__ void bn_eval(const float *x, float *y, const float *a, con
     }
 }
 
-extern "C" __global__ void bn_bwd(const float *dy, float *dx, const float *xhat, const float *inv,
-                                  const float *params, float *grad, Bn p) {
-    const u32 j = blockIdx.x * blockDim.x + threadIdx.x;
-    if (j >= p.w) return;
+extern "C" __global__ void bn_bwd(const float * __restrict__ dy, float * __restrict__ dx,
+                                  const float * __restrict__ xhat, const float * __restrict__ inv,
+                                  const float * __restrict__ params, float * __restrict__ grad, Bn p) {
+    __shared__ float part_w[16][32];
+    __shared__ float part_b[16][32];
+    const u32 tx = threadIdx.x;
+    const u32 ty = threadIdx.y;
+    const u32 j = blockIdx.x * 32u + tx;
+    const bool valid = j < p.w;
     const float nf = (float)p.n;
+
     float sw = 0.0f, sb = 0.0f;
-    for (u32 i = 0; i < p.n; i++) {
-        const float d = dy[(u64)i * p.w + j];
-        sw += d * xhat[(u64)i * p.w + j];
-        sb += d;
+    if (valid) {
+        for (u32 i = ty; i < p.n; i += 16u) {
+            const u64 idx = (u64)i * p.w + j;
+            const float d = dy[idx];
+            sw += d * xhat[idx];
+            sb += d;
+        }
     }
-    grad[p.gamma_off + j] = sw;
-    grad[p.beta_off + j] = sb;
-    const float gamma = params[p.gamma_off + j];
-    const float mean_dx = gamma * sb / nf;
-    const float mean_dxx = gamma * sw / nf;
-    for (u32 i = 0; i < p.n; i++) {
-        const float dxv = gamma * dy[(u64)i * p.w + j];
-        dx[(u64)i * p.w + j] = inv[j] * (dxv - mean_dx - xhat[(u64)i * p.w + j] * mean_dxx);
+    part_w[ty][tx] = sw;
+    part_b[ty][tx] = sb;
+    __syncthreads();
+    if (ty == 0u) {
+        float tot_w = 0.0f, tot_b = 0.0f;
+        for (u32 l = 0u; l < 16u; l++) {
+            tot_w += part_w[l][tx];
+            tot_b += part_b[l][tx];
+        }
+        if (valid) {
+            grad[p.gamma_off + j] = tot_w;
+            grad[p.beta_off + j] = tot_b;
+            const float gamma = params[p.gamma_off + j];
+            part_w[0][tx] = gamma * tot_w / nf;
+            part_b[0][tx] = gamma * tot_b / nf;
+        } else {
+            part_w[0][tx] = 0.0f;
+            part_b[0][tx] = 0.0f;
+        }
+    }
+    __syncthreads();
+    if (valid) {
+        const float gamma = params[p.gamma_off + j];
+        const float invj = inv[j];
+        const float mean_dxx = part_w[0][tx];
+        const float mean_dx = part_b[0][tx];
+        for (u32 i = ty; i < p.n; i += 16u) {
+            const u64 idx = (u64)i * p.w + j;
+            const float dxv = gamma * dy[idx];
+            dx[idx] = invj * (dxv - mean_dx - xhat[idx] * mean_dxx);
+        }
     }
 }
 

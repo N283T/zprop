@@ -334,10 +334,20 @@ fn runCase(gpa: Allocator, ctx: *gpu.Context, c: Case, seed: u64, stats: *Stats,
     // The gradients of W_h and b_h are zero at depth 1 on every side.
     if (a.depth == 1 and !a.isModern()) for (gg[l.w_h..][0 .. dh * dh]) |x| try std.testing.expectEqual(@as(f32, 0), x);
 
+    // On targets without CPU FMA (e.g. baseline x86_64), CPU f32 GEMM uses
+    // separate mul+add while CUDA uses __fmaf_rn. A 1-ULP difference in a
+    // pre-activation can flip a single piecewise-linear activation kink
+    // (ReLU/LeakyReLU/PReLU) relative to CPU f32, shifting one edge's
+    // gradient by ~1e-4 while outputs and loss still match to ~1e-7.
+    const case_floor: f64 = if (!zp.gemm.has_fma and switch (a.activation) {
+        .relu, .leaky_relu, .prelu => true,
+        else => false,
+    }) 5e-4 else floor_rel;
+
     var failed = false;
     const Check = struct {
-        fn one(name: []const u8, case: []const u8, eg: anytype, ec: anytype, st: *Stats, rep: bool, fail: *bool) void {
-            const bound = factor * ec.norm + floor_rel;
+        fn one(name: []const u8, case: []const u8, eg: anytype, ec: anytype, floor: f64, st: *Stats, rep: bool, fail: *bool) void {
+            const bound = factor * ec.norm + floor;
             const ok = eg.norm <= bound and std.math.isFinite(eg.norm);
             st.count += 1;
             st.worst_ratio = @max(st.worst_ratio, eg.norm / @max(ec.norm, 1e-12));
@@ -350,12 +360,12 @@ fn runCase(gpa: Allocator, ctx: *gpu.Context, c: Case, seed: u64, stats: *Stats,
     };
     for (tensors.items) |t| {
         const ref = g64[t.off..][0..t.len];
-        Check.one(t.name, c.name, relErr(f32, gg[t.off..][0..t.len], ref), relErr(f32, g32[t.off..][0..t.len], ref), stats, report, &failed);
+        Check.one(t.name, c.name, relErr(f32, gg[t.off..][0..t.len], ref), relErr(f32, g32[t.off..][0..t.len], ref), case_floor, stats, report, &failed);
     }
-    Check.one("outputs", c.name, relErr(f32, out_g, out64), relErr(f32, out32, out64), stats, report, &failed);
+    Check.one("outputs", c.name, relErr(f32, out_g, out64), relErr(f32, out32, out64), floor_rel, stats, report, &failed);
     if (a.batch_norm) {
-        Check.one("bn_mean", c.name, relErr(f32, bng_mean, bn64_mean), relErr(f32, bn32_mean, bn64_mean), stats, report, &failed);
-        Check.one("bn_var", c.name, relErr(f32, bng_var, bn64_var), relErr(f32, bn32_var, bn64_var), stats, report, &failed);
+        Check.one("bn_mean", c.name, relErr(f32, bng_mean, bn64_mean), relErr(f32, bn32_mean, bn64_mean), floor_rel, stats, report, &failed);
+        Check.one("bn_var", c.name, relErr(f32, bng_var, bn64_var), relErr(f32, bn32_var, bn64_var), floor_rel, stats, report, &failed);
     }
     if (count > 0) {
         const el = @abs(loss_g - loss64) / @abs(loss64);
@@ -989,7 +999,9 @@ test "GPU inference (gpu_model) against model.zig: odd widths, atom message pass
                 }
                 try runner.run(&gm, gs, 3, idx, width, gpu_out);
                 for (cpu, gpu_out) |c, g| {
-                    if (spec.exact) {
+                    // Bit-exactness requires CPU FMA to match GPU FMA
+                    // (gemm.zig uses separate mul+add on baseline x86_64).
+                    if (spec.exact and zp.gemm.has_fma) {
                         try std.testing.expectEqual(c, g);
                     } else {
                         // Metal's exp, tanh and log against Zig's: a few

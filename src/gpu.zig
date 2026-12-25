@@ -153,6 +153,7 @@ pub fn threadsOf(k: Kernel) usize {
     return switch (k) {
         .gemm_nn, .gemm_nt, .gemm_tn, .gemm_tt => 128,
         .colsum => 32 * 16,
+        .bn_train, .bn_bwd => if (cuda.enabled) 32 * 16 else 1,
         .sum_partials, .max_abs_partials, .rmsnorm_fwd, .rmsnorm_bwd_dx, .layernorm_fwd, .layernorm_bwd_dx => 256,
         // `dispatch2` grids: 32 x 8.
         .gemm_reduce,
